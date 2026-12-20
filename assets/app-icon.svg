@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1b1f27"/>
+      <stop offset="100%" stop-color="#0d1015"/>
+    </linearGradient>
+    <linearGradient id="cardBody" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2c3340"/>
+      <stop offset="100%" stop-color="#1b2029"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5b34c"/>
+      <stop offset="100%" stop-color="#d4781c"/>
+    </linearGradient>
+    <linearGradient id="goldPin" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffd580"/>
+      <stop offset="100%" stop-color="#c98026"/>
+    </linearGradient>
+  </defs>
+  <!-- Background squircle -->
+  <rect x="44" y="44" width="936" height="936" rx="210" fill="url(#bg)" stroke="#2e3645" stroke-width="12"/>
+  <!-- Subtle concentric lens rings -->
+  <circle cx="512" cy="540" r="340" fill="none" stroke="#ffffff" stroke-opacity="0.04" stroke-width="2"/>
+  <circle cx="512" cy="540" r="270" fill="none" stroke="#ffffff" stroke-opacity="0.05" stroke-width="2"/>
+  <!-- SD Card silhouette with chamfered top-right corner -->
+  <path d="M 276 196
+           L 618 196
+           L 748 326
+           L 748 790
+           Q 748 828 710 828
+           L 276 828
+           Q 238 828 238 790
+           L 238 234
+           Q 238 196 276 196 Z"
+        fill="url(#cardBody)" stroke="#475166" stroke-width="10"/>
+  <!-- Gold SD contact pins along top -->
+  <rect x="306" y="226" width="38" height="92" rx="8" fill="url(#goldPin)"/>
+  <rect x="366" y="226" width="38" height="92" rx="8" fill="url(#goldPin)"/>
+  <rect x="426" y="226" width="38" height="92" rx="8" fill="url(#goldPin)"/>
+  <rect x="486" y="226" width="38" height="92" rx="8" fill="url(#goldPin)"/>
+  <rect x="546" y="226" width="38" height="92" rx="8" fill="url(#goldPin)"/>
+  <!-- Inner label plate -->
+  <rect x="292" y="372" width="402" height="398" rx="34" fill="#13171e" stroke="#2d3545" stroke-width="6"/>
+  <!-- Aperture + Sync ring emblem -->
+  <circle cx="493" cy="548" r="118" fill="none" stroke="url(#amber)" stroke-width="20" stroke-dasharray="510 120" stroke-linecap="round"/>
+  <circle cx="493" cy="548" r="56" fill="none" stroke="#f5b34c" stroke-opacity="0.45" stroke-width="10"/>
+  <!-- Upward offload arrow inside aperture -->
+  <path d="M 493 594 L 493 506 M 456 540 L 493 502 L 530 540"
+        fill="none" stroke="#ffd894" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Lock notch accent on left edge -->
+  <rect x="228" y="356" width="18" height="72" rx="6" fill="url(#amber)"/>
+  <!-- Bottom indicator dot -->
+  <rect x="426" y="712" width="134" height="16" rx="8" fill="#2c3547"/>
+  <rect x="426" y="712" width="84" height="16" rx="8" fill="url(#amber)"/>
+</svg>

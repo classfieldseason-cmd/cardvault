@@ -1,0 +1,549 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Camera,
+  FolderTree,
+  HardDrive,
+  History,
+  Loader2,
+  Monitor,
+  Server,
+  Smartphone,
+  Zap,
+} from "lucide-react";
+import { api, DEFAULT_CONFIG, isTauriRuntime } from "./api";
+import { HistoryView } from "./components/HistoryView";
+import { OffloadView } from "./components/OffloadView";
+import { RulesView } from "./components/RulesView";
+import { TargetsView } from "./components/TargetsView";
+import type {
+  AppConfig,
+  AutoSyncCountdownPayload,
+  CardScanResult,
+  CardVolume,
+  FileTransferEvent,
+  PlatformInfo,
+  SyncHistoryRecord,
+  SyncProgress,
+} from "./types";
+
+type NavTab = "offload" | "targets" | "rules" | "history";
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone: "info" | "success" | "error";
+}
+
+export function App() {
+  const [tab, setTab] = useState<NavTab>("offload");
+  const [platform, setPlatform] = useState<PlatformInfo | null>(null);
+  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [cards, setCards] = useState<CardVolume[]>([]);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<CardScanResult | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [selectedTargetIds, setSelectedTargetIds] = useState<string[]>([]);
+  const [progress, setProgress] = useState<SyncProgress | null>(null);
+  const [fileEvents, setFileEvents] = useState<FileTransferEvent[]>([]);
+  const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
+  const [countdown, setCountdown] = useState<AutoSyncCountdownPayload | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const showToast = useCallback(
+    (message: string, tone: "info" | "success" | "error" = "info") => {
+      const id = Date.now();
+      setToast({ id, message, tone });
+      window.setTimeout(() => {
+        setToast((cur) => (cur?.id === id ? null : cur));
+      }, 4200);
+    },
+    []
+  );
+
+  const refreshConfig = useCallback(async () => {
+    const cfg = await api.getConfig();
+    setConfig(cfg);
+    setSelectedTargetIds((prev) => {
+      const validPrev = prev.filter((id) => cfg.targets.some((t) => t.id === id));
+      if (validPrev.length > 0) return validPrev;
+      return cfg.targets.filter((t) => t.enabled).map((t) => t.id);
+    });
+  }, []);
+
+  const refreshCards = useCallback(async () => {
+    const list = await api.listCards();
+    setCards(list);
+    setSelectedCardId((prev) => {
+      if (prev && list.some((c) => c.id === prev)) return prev;
+      return list[0]?.id ?? null;
+    });
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    const items = await api.getHistory();
+    setHistory(items);
+  }, []);
+
+  // Initial bootstrap + Tauri event subscriptions
+  useEffect(() => {
+    (async () => {
+      try {
+        const [plat, activeProg] = await Promise.all([
+          api.getPlatformInfo(),
+          api.getActiveProgress(),
+        ]);
+        setPlatform(plat);
+        if (activeProg) setProgress(activeProg);
+        await Promise.all([refreshConfig(), refreshCards(), refreshHistory()]);
+      } catch (e) {
+        showToast(`初始化失败：${String(e)}`, "error");
+      }
+    })();
+
+    let unlisteners: Array<() => void> = [];
+    (async () => {
+      const u1 = await api.onSyncProgress((p) => setProgress(p));
+      const u2 = await api.onFileEvent((ev) => {
+        setFileEvents((prev) => [ev, ...prev].slice(0, 120));
+      });
+      const u3 = await api.onSyncFinished(async (rec) => {
+        setCountdown(null);
+        await Promise.all([refreshConfig(), refreshHistory()]);
+        if (rec.status === "completed") {
+          showToast(
+            `转存完成：新增 ${rec.transferredFiles} 个文件，跳过 ${rec.skippedFiles} 个`,
+            "success"
+          );
+        }
+      });
+      const u4 = await api.onCardsChanged((nextCards) => {
+        setCards(nextCards);
+        setSelectedCardId((prev) =>
+          prev && nextCards.some((c) => c.id === prev)
+            ? prev
+            : nextCards[0]?.id ?? null
+        );
+      });
+      const u5 = await api.onAutoSyncCountdown((payload) => {
+        setCountdown(payload.secondsLeft > 0 ? payload : null);
+      });
+      unlisteners = [u1, u2, u3, u4, u5];
+    })();
+
+    return () => {
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [refreshCards, refreshConfig, refreshHistory, showToast]);
+
+  // Scan selected card whenever selection or organizer/targets change
+  useEffect(() => {
+    if (!selectedCardId || !isTauriRuntime()) {
+      setScanResult(null);
+      return;
+    }
+    let active = true;
+    setScanning(true);
+    api
+      .scanCard(selectedCardId)
+      .then((res) => {
+        if (active) setScanResult(res);
+      })
+      .catch((err) => {
+        if (active) {
+          setScanResult(null);
+          showToast(`扫描存储卡失败：${String(err)}`, "error");
+        }
+      })
+      .finally(() => {
+        if (active) setScanning(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedCardId, config.organizer, config.targets.length, progress?.stage, showToast]);
+
+  const isMobile = platform?.isMobile ?? false;
+
+  const handleSaveConfig = async (next: AppConfig) => {
+    const saved = await api.saveConfig(next);
+    setConfig(saved);
+  };
+
+  const handleAddManualFolder = async () => {
+    try {
+      if (isMobile) {
+        const updated = await api.pickAndroidSafDirectory();
+        setCards(updated);
+        if (updated[0]) setSelectedCardId(updated[0].id);
+        showToast("已授权并加载 Android SD/OTG 存储目录", "success");
+      } else {
+        const picked = await api.pickFolderDialog("选择相机 SD 卡或素材目录");
+        if (picked) {
+          const updated = await api.addCustomSource(picked);
+          setCards(updated);
+          const added = updated.find((c) => c.mountPath === picked);
+          if (added) setSelectedCardId(added.id);
+          showToast("已添加存储源目录", "success");
+        }
+      }
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleRemoveManualSource = async (cardId: string) => {
+    try {
+      const updated = await api.removeCustomSource(cardId);
+      setCards(updated);
+      setSelectedCardId(updated[0]?.id ?? null);
+      showToast("已移除自定义存储源", "info");
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleCreateDemo = async () => {
+    try {
+      const [card, target] = await api.createDemoWorkspace();
+      await Promise.all([refreshConfig(), refreshCards()]);
+      setSelectedCardId(card.id);
+      setSelectedTargetIds([target.id]);
+      showToast("已生成模拟 Sony SD 卡与本地演练备份库，可直接点击「立即转存」体验！", "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleStartSync = async () => {
+    if (!selectedCardId) return;
+    setFileEvents([]);
+    setCountdown(null);
+    try {
+      await api.startSync(selectedCardId, selectedTargetIds);
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleCancelSync = async () => {
+    try {
+      await api.cancelSync();
+      showToast("正在停止当前转存任务...", "info");
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleDismissCountdown = async () => {
+    setCountdown(null);
+    const next = { ...config, autoSyncOnInsert: false };
+    await handleSaveConfig(next);
+    showToast("已取消本次自动同步（可在规则页重新开启插卡自动同步）", "info");
+  };
+
+  const handleOpenFolder = async (targetId: string, subpath?: string | null) => {
+    try {
+      const res = await api.openTargetFolder(targetId, subpath);
+      showToast(res.message, res.opened ? "success" : "info");
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleToggleTargetSelection = (targetId: string) => {
+    setSelectedTargetIds((prev) =>
+      prev.includes(targetId)
+        ? prev.filter((id) => id !== targetId)
+        : [...prev, targetId]
+    );
+  };
+
+  const isRunning =
+    progress != null &&
+    ["scanning", "organizing", "transferring", "verifying"].includes(progress.stage);
+
+  const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: number }[] = [
+    {
+      id: "offload",
+      label: "转存总览",
+      icon: <HardDrive className="w-4 h-4" />,
+      badge: cards.length > 0 ? cards.length : undefined,
+    },
+    {
+      id: "targets",
+      label: "存储目标",
+      icon: <Server className="w-4 h-4" />,
+      badge: config.targets.filter((t) => t.enabled).length || undefined,
+    },
+    {
+      id: "rules",
+      label: "整理规则",
+      icon: <FolderTree className="w-4 h-4" />,
+    },
+    {
+      id: "history",
+      label: "备份历史",
+      icon: <History className="w-4 h-4" />,
+      badge: history.length > 0 ? history.length : undefined,
+    },
+  ];
+
+  const platformBadge =
+    platform?.os === "macos"
+      ? "macOS"
+      : platform?.os === "windows"
+      ? "Windows"
+      : platform?.os === "android"
+      ? "Android"
+      : "Desktop";
+
+  return (
+    <div className="min-h-screen flex flex-col md:flex-row bg-[#0c0e12] text-[#edf0f5]">
+      {/* Desktop Sidebar */}
+      <aside className="hidden md:flex md:w-64 lg:w-68 shrink-0 flex-col justify-between border-r border-white/8 bg-[#11141c] p-4">
+        <div className="space-y-6">
+          {/* Brand */}
+          <div className="flex items-center gap-3 px-2 pt-1">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#2b3240] to-[#161a22] border border-[#e89b3c]/35 flex items-center justify-center shadow-inner">
+              <Camera className="w-5 h-5 text-[#e89b3c]" />
+            </div>
+            <div>
+              <div className="text-sm font-bold tracking-wide text-white flex items-center gap-1.5">
+                影匣 <span className="text-[#e89b3c] font-semibold">CardVault</span>
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                相机 SD 卡自动转存归档
+              </div>
+            </div>
+          </div>
+
+          {/* Nav items */}
+          <nav className="space-y-1">
+            {navItems.map((item) => {
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setTab(item.id)}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition ${
+                    active
+                      ? "bg-[#e89b3c]/15 text-amber-200 border border-[#e89b3c]/30"
+                      : "text-zinc-400 hover:text-zinc-100 hover:bg-white/5 border border-transparent"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    {item.icon}
+                    {item.label}
+                  </span>
+                  {item.badge != null && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-white/8 font-mono-num text-[10px] text-zinc-300">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Active Sync Status Pill */}
+          {isRunning && (
+            <div
+              onClick={() => setTab("offload")}
+              className="cursor-pointer p-3 rounded-xl bg-[#e89b3c]/12 border border-[#e89b3c]/35 space-y-1.5"
+            >
+              <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#e89b3c]" />
+                正在转存中...
+              </div>
+              <div className="text-[11px] text-amber-100/75 truncate">
+                {progress?.currentFileName ?? progress?.message}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer quick toggle + platform badge */}
+        <div className="space-y-3 pt-4 border-t border-white/8">
+          <div className="flex items-center justify-between px-2 py-2 rounded-xl bg-[#161b25] border border-white/6">
+            <div className="flex items-center gap-2 text-xs text-zinc-300">
+              <Zap
+                className={`w-3.5 h-3.5 ${
+                  config.autoSyncOnInsert ? "text-[#e89b3c]" : "text-zinc-500"
+                }`}
+              />
+              插卡自动同步
+            </div>
+            <button
+              onClick={() =>
+                handleSaveConfig({
+                  ...config,
+                  autoSyncOnInsert: !config.autoSyncOnInsert,
+                })
+              }
+              className={`relative w-9 h-5 rounded-full transition ${
+                config.autoSyncOnInsert ? "bg-[#e89b3c]" : "bg-zinc-700"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
+                  config.autoSyncOnInsert ? "translate-x-4" : "translate-x-0"
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="px-2 flex items-center justify-between text-[11px] text-zinc-500">
+            <span className="flex items-center gap-1.5">
+              {isMobile ? (
+                <Smartphone className="w-3.5 h-3.5" />
+              ) : (
+                <Monitor className="w-3.5 h-3.5" />
+              )}
+              {platformBadge} · v{platform?.appVersion ?? "0.1.0"}
+            </span>
+            <span className="text-[10px] text-zinc-600">macOS / Win / Android</span>
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Top Header */}
+      <header className="md:hidden sticky top-0 z-30 flex items-center justify-between px-4 py-3 pt-safe bg-[#11141c]/95 backdrop-blur border-b border-white/8">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-[#1d2330] border border-[#e89b3c]/35 flex items-center justify-center">
+            <Camera className="w-4 h-4 text-[#e89b3c]" />
+          </div>
+          <div>
+            <div className="text-sm font-bold text-white leading-tight">
+              影匣 <span className="text-[#e89b3c]">CardVault</span>
+            </div>
+            <div className="text-[10px] text-zinc-500">{platformBadge} 版</div>
+          </div>
+        </div>
+        <button
+          onClick={() =>
+            handleSaveConfig({
+              ...config,
+              autoSyncOnInsert: !config.autoSyncOnInsert,
+            })
+          }
+          className={`px-2.5 py-1 rounded-full text-[11px] flex items-center gap-1 border ${
+            config.autoSyncOnInsert
+              ? "bg-[#e89b3c]/15 text-amber-200 border-[#e89b3c]/40"
+              : "bg-white/6 text-zinc-400 border-white/10"
+          }`}
+        >
+          <Zap className="w-3 h-3" />
+          {config.autoSyncOnInsert ? "自动同步开" : "手动模式"}
+        </button>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-7 pb-24 md:pb-8">
+        <div className="max-w-6xl mx-auto">
+          {!isTauriRuntime() && (
+            <div className="mb-4 px-3.5 py-2 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-sky-200">
+              当前处于纯浏览器界面预览模式；使用 <code className="font-mono-num">pnpm tauri:dev</code> 或打包后的 macOS / Windows / Android 客户端即可启用真机 SD 卡检测、SMB/FTP/WebDAV 与网盘挂载传输。
+            </div>
+          )}
+
+          {tab === "offload" && (
+            <OffloadView
+              cards={cards}
+              selectedCardId={selectedCardId}
+              scanResult={scanResult}
+              scanning={scanning}
+              targets={config.targets}
+              selectedTargetIds={selectedTargetIds}
+              progress={progress}
+              fileEvents={fileEvents}
+              countdown={countdown}
+              autoSyncOnInsert={config.autoSyncOnInsert}
+              isMobile={isMobile}
+              onSelectCard={setSelectedCardId}
+              onToggleTargetSelection={handleToggleTargetSelection}
+              onRefreshCards={refreshCards}
+              onAddManualFolder={handleAddManualFolder}
+              onRemoveManualSource={handleRemoveManualSource}
+              onCreateDemo={handleCreateDemo}
+              onStartSync={handleStartSync}
+              onCancelSync={handleCancelSync}
+              onDismissCountdown={handleDismissCountdown}
+              onOpenFolder={handleOpenFolder}
+              onGoToTargets={() => setTab("targets")}
+            />
+          )}
+
+          {tab === "targets" && (
+            <TargetsView
+              targets={config.targets}
+              isMobile={isMobile}
+              onRefreshConfig={refreshConfig}
+              onOpenFolder={handleOpenFolder}
+              onToast={showToast}
+            />
+          )}
+
+          {tab === "rules" && (
+            <RulesView
+              config={config}
+              onSaveConfig={handleSaveConfig}
+              onToast={showToast}
+            />
+          )}
+
+          {tab === "history" && (
+            <HistoryView
+              history={history}
+              onClearHistory={async () => {
+                await api.clearHistory();
+                await refreshHistory();
+                showToast("已清空备份历史记录", "info");
+              }}
+              onOpenFolder={handleOpenFolder}
+            />
+          )}
+        </div>
+      </main>
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[#11141c]/95 backdrop-blur border-t border-white/10 px-2 pt-2 pb-safe">
+        <div className="grid grid-cols-4 gap-1">
+          {navItems.map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] gap-1 transition ${
+                  active ? "text-[#e89b3c] bg-[#e89b3c]/10" : "text-zinc-400"
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Toast */}
+      {toast && (
+        <div className="fixed bottom-20 md:bottom-6 right-4 left-4 md:left-auto z-50 md:max-w-md">
+          <div
+            className={`px-4 py-3 rounded-xl border text-xs shadow-2xl backdrop-blur-md ${
+              toast.tone === "success"
+                ? "bg-emerald-950/90 border-emerald-500/40 text-emerald-100"
+                : toast.tone === "error"
+                ? "bg-rose-950/90 border-rose-500/40 text-rose-100"
+                : "bg-[#1a202c]/95 border-white/15 text-zinc-100"
+            }`}
+          >
+            {toast.message}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

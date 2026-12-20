@@ -1,0 +1,464 @@
+use crate::detector::{current_platform_name, detect_cards};
+use crate::engine::run_sync_job;
+use crate::models::{
+    AppConfig, CardScanResult, CardVolume, ConnectionTestResult, CustomSourceEntry,
+    OpenTargetResult, OrganizerPreviewItem, OrganizerRule, PlatformInfo, StorageTarget,
+    SyncHistoryRecord, SyncProgress, TargetConfig,
+};
+use crate::opener::open_target_destination;
+use crate::organizer::preview_organizer_rule;
+use crate::scanner::{scan_card_files, summarize_scan};
+use crate::state::AppState;
+use crate::storage::build_backend;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+
+type CmdResult<T> = Result<T, String>;
+
+fn err_str<E: std::fmt::Display>(err: E) -> String {
+    err.to_string()
+}
+
+#[tauri::command]
+pub async fn get_platform_info(state: State<'_, Arc<AppState>>) -> CmdResult<PlatformInfo> {
+    Ok(PlatformInfo {
+        os: current_platform_name().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        is_mobile: cfg!(any(target_os = "android", target_os = "ios")),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        data_dir: state.data_dir.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn get_config(state: State<'_, Arc<AppState>>) -> CmdResult<AppConfig> {
+    Ok(state.config.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn save_config(
+    state: State<'_, Arc<AppState>>,
+    config: AppConfig,
+) -> CmdResult<AppConfig> {
+    {
+        let mut guard = state.config.write().await;
+        *guard = config.clone();
+    }
+    state.save_config().await.map_err(err_str)?;
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn list_cards(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<CardVolume>> {
+    let (detect_all, custom_sources) = {
+        let cfg = state.config.read().await;
+        (cfg.detect_all_removable, cfg.custom_sources.clone())
+    };
+    let cards = tokio::task::spawn_blocking(move || detect_cards(detect_all, &custom_sources))
+        .await
+        .map_err(err_str)?;
+    {
+        let mut guard = state.detected_cards.write().await;
+        *guard = cards.clone();
+    }
+    Ok(cards)
+}
+
+#[tauri::command]
+pub async fn add_custom_source(
+    state: State<'_, Arc<AppState>>,
+    name: Option<String>,
+    path: String,
+) -> CmdResult<Vec<CardVolume>> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    let p = PathBuf::from(&trimmed);
+    if !p.exists() && !trimmed.starts_with("content://") {
+        return Err(format!("目录不存在：{}", trimmed));
+    }
+    let display_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "自定义存储卡".to_string())
+        });
+
+    let entry = CustomSourceEntry {
+        id: format!("src_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        name: display_name,
+        path: trimmed.clone(),
+    };
+
+    {
+        let mut cfg = state.config.write().await;
+        if !cfg.custom_sources.iter().any(|s| s.path == trimmed) {
+            cfg.custom_sources.push(entry);
+        }
+    }
+    state.save_config().await.map_err(err_str)?;
+    list_cards(state).await
+}
+
+#[tauri::command]
+pub async fn remove_custom_source(
+    state: State<'_, Arc<AppState>>,
+    source_id: String,
+) -> CmdResult<Vec<CardVolume>> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.custom_sources.retain(|s| s.id != source_id);
+    }
+    state.save_config().await.map_err(err_str)?;
+    list_cards(state).await
+}
+
+/// Create a realistic simulated Sony/Fujifilm SD card + local backup vault inside the app data dir
+/// so users can immediately test auto-detection, EXIF/date organization, incremental skip, and one-click open.
+#[tauri::command]
+pub async fn create_demo_workspace(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<(CardVolume, StorageTarget)> {
+    let demo_card_dir = state.data_dir.join("demo_sd_card_sony");
+    let demo_vault_dir = state.data_dir.join("demo_nas_vault");
+
+    let dcim = demo_card_dir.join("DCIM/100MSDCF");
+    let clip = demo_card_dir.join("PRIVATE/M4ROOT/CLIP");
+    fs::create_dir_all(&dcim).map_err(err_str)?;
+    fs::create_dir_all(&clip).map_err(err_str)?;
+    fs::create_dir_all(&demo_vault_dir).map_err(err_str)?;
+
+    // Create sample RAW, JPG, MP4, and paired Sony XML/XMP sidecars with deterministic bytes.
+    let samples = vec![
+        (dcim.join("DSC08412.ARW"), 420_000usize),
+        (dcim.join("DSC08412.JPG"), 185_000usize),
+        (dcim.join("DSC08412.XMP"), 2_048usize),
+        (dcim.join("DSC08413.ARW"), 430_000usize),
+        (dcim.join("DSC08413.JPG"), 192_000usize),
+        (clip.join("C0019.MP4"), 1_250_000usize),
+        (clip.join("C0019M01.XML"), 1_640usize),
+    ];
+
+    for (idx, (path, size)) in samples.into_iter().enumerate() {
+        if !path.exists() {
+            let mut data = vec![((idx * 37 + 13) % 251) as u8; size];
+            if size > 16 {
+                data[0..8].copy_from_slice(b"CARDVLT!");
+            }
+            fs::write(&path, &data).map_err(err_str)?;
+        }
+    }
+
+    let card_path_str = demo_card_dir.to_string_lossy().to_string();
+    let vault_path_str = demo_vault_dir.to_string_lossy().to_string();
+
+    let created_target: StorageTarget = {
+        let mut cfg = state.config.write().await;
+        if !cfg.custom_sources.iter().any(|s| s.path == card_path_str) {
+            cfg.custom_sources.push(CustomSourceEntry {
+                id: "demo_sony_card".to_string(),
+                name: "SONY_A7M4_DEMO (模拟 SD 卡)".to_string(),
+                path: card_path_str.clone(),
+            });
+        }
+        if let Some(existing) = cfg.targets.iter().find(|t| t.id == "demo_local_vault") {
+            existing.clone()
+        } else {
+            let target = StorageTarget {
+                id: "demo_local_vault".to_string(),
+                name: "本地演练备份库 (Demo Vault)".to_string(),
+                enabled: true,
+                config: TargetConfig::Local {
+                    base_path: vault_path_str,
+                },
+                last_dest_subpath: None,
+                last_sync_at: None,
+                total_synced_files: 0,
+                total_synced_bytes: 0,
+            };
+            cfg.targets.push(target.clone());
+            target
+        }
+    };
+    state.save_config().await.map_err(err_str)?;
+
+    let cards = list_cards(state).await?;
+    let card = cards
+        .into_iter()
+        .find(|c| c.mount_path == card_path_str)
+        .ok_or_else(|| "创建模拟 SD 卡失败".to_string())?;
+
+    Ok((card, created_target))
+}
+
+#[tauri::command]
+pub async fn scan_card(
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+) -> CmdResult<CardScanResult> {
+    let card = {
+        let cards = state.detected_cards.read().await;
+        cards.iter().find(|c| c.id == card_id).cloned()
+    };
+
+    let card = match card {
+        Some(c) => c,
+        None => {
+            let refreshed = list_cards(state.clone()).await?;
+            refreshed
+                .into_iter()
+                .find(|c| c.id == card_id)
+                .ok_or_else(|| format!("未找到存储卡: {}", card_id))?
+        }
+    };
+
+    let (rule, enabled_ids) = {
+        let cfg = state.config.read().await;
+        let ids: Vec<String> = cfg
+            .targets
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| t.id.clone())
+            .collect();
+        (cfg.organizer.clone(), ids)
+    };
+
+    let files = scan_card_files(&card, &rule, &state, &enabled_ids)
+        .await
+        .map_err(err_str)?;
+    Ok(summarize_scan(card, &files))
+}
+
+#[tauri::command]
+pub async fn upsert_target(
+    state: State<'_, Arc<AppState>>,
+    mut target: StorageTarget,
+) -> CmdResult<StorageTarget> {
+    if target.id.trim().is_empty() {
+        target.id = format!("tgt_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    }
+    if target.name.trim().is_empty() {
+        return Err("存储目标名称不能为空".to_string());
+    }
+
+    {
+        let mut cfg = state.config.write().await;
+        if let Some(pos) = cfg.targets.iter().position(|t| t.id == target.id) {
+            // Preserve stats & last folder if updating an existing target.
+            let prev = &cfg.targets[pos];
+            if target.last_dest_subpath.is_none() {
+                target.last_dest_subpath = prev.last_dest_subpath.clone();
+            }
+            if target.last_sync_at.is_none() {
+                target.last_sync_at = prev.last_sync_at.clone();
+            }
+            target.total_synced_files = prev.total_synced_files;
+            target.total_synced_bytes = prev.total_synced_bytes;
+            cfg.targets[pos] = target.clone();
+        } else {
+            cfg.targets.push(target.clone());
+        }
+    }
+    state.save_config().await.map_err(err_str)?;
+    Ok(target)
+}
+
+#[tauri::command]
+pub async fn delete_target(
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+) -> CmdResult<()> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.targets.retain(|t| t.id != target_id);
+    }
+    state.save_config().await.map_err(err_str)?;
+    state.clear_target_ledger(&target_id).await.map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn toggle_target(
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+    enabled: bool,
+) -> CmdResult<StorageTarget> {
+    let updated = {
+        let mut cfg = state.config.write().await;
+        let t = cfg
+            .targets
+            .iter_mut()
+            .find(|t| t.id == target_id)
+            .ok_or_else(|| "找不到指定的存储目标".to_string())?;
+        t.enabled = enabled;
+        t.clone()
+    };
+    state.save_config().await.map_err(err_str)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn test_target_connection(target: StorageTarget) -> CmdResult<ConnectionTestResult> {
+    let backend = build_backend(&target).map_err(err_str)?;
+    backend.test_connection().await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn clear_target_ledger(
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+) -> CmdResult<()> {
+    state.clear_target_ledger(&target_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn preview_organizer(
+    rule: OrganizerRule,
+    card_name: Option<String>,
+) -> CmdResult<Vec<OrganizerPreviewItem>> {
+    let card = card_name.unwrap_or_else(|| "SONY_A7M4".to_string());
+    Ok(preview_organizer_rule(&rule, &card))
+}
+
+#[tauri::command]
+pub async fn start_sync(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+    target_ids: Option<Vec<String>>,
+) -> CmdResult<String> {
+    if state.is_sync_running().await {
+        return Err("已有转存任务正在运行中".to_string());
+    }
+
+    let card = {
+        let cards = state.detected_cards.read().await;
+        cards.iter().find(|c| c.id == card_id).cloned()
+    }
+    .ok_or_else(|| format!("找不到存储卡: {}", card_id))?;
+
+    let state_arc = Arc::clone(&state);
+    let ids = target_ids.unwrap_or_default();
+
+    tokio::spawn(async move {
+        if let Err(err) = run_sync_job(app, state_arc, card, ids).await {
+            log::error!("Sync job error: {err}");
+        }
+    });
+
+    Ok("started".to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_sync(state: State<'_, Arc<AppState>>) -> CmdResult<bool> {
+    let guard = state.active_cancel.lock().await;
+    if let Some(token) = guard.as_ref() {
+        token.cancel();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn get_active_progress(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<Option<SyncProgress>> {
+    Ok(state.active_progress.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn get_history(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<SyncHistoryRecord>> {
+    Ok(state.history.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn clear_history(state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    {
+        let mut h = state.history.write().await;
+        h.clear();
+    }
+    state.save_history().await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn open_target_folder(
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+    subpath: Option<String>,
+) -> CmdResult<OpenTargetResult> {
+    let target = {
+        let cfg = state.config.read().await;
+        cfg.targets.iter().find(|t| t.id == target_id).cloned()
+    }
+    .ok_or_else(|| "找不到指定的存储目标".to_string())?;
+
+    open_target_destination(&target, subpath.as_deref()).map_err(err_str)
+}
+
+#[cfg(target_os = "android")]
+fn resolve_android_saf_tree_to_path(uri: &str) -> Option<String> {
+    // Convert standard ExternalStorageProvider tree URIs:
+    // content://com.android.externalstorage.documents/tree/XXXX-XXXX%3ADCIM -> /storage/XXXX-XXXX/DCIM
+    let marker = "/tree/";
+    let idx = uri.find(marker)?;
+    let encoded = &uri[idx + marker.len()..];
+    let decoded = urlencoding::decode(encoded).ok()?;
+    let (vol, rel) = decoded.split_once(':')?;
+    let base = if vol == "primary" {
+        "/storage/emulated/0".to_string()
+    } else {
+        format!("/storage/{vol}")
+    };
+    let candidate = if rel.is_empty() {
+        base
+    } else {
+        format!("{base}/{rel}")
+    };
+    if PathBuf::from(&candidate).is_dir() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn pick_android_saf_directory(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<Vec<CardVolume>> {
+    use tauri_plugin_android_fs::AndroidFsExt;
+    let api = app.android_fs_async();
+    let dir_uri = api
+        .picker()
+        .pick_dir(None, false)
+        .await
+        .map_err(err_str)?;
+    if let Some(uri) = dir_uri {
+        let _ = api.picker().persist_uri_permission(&uri).await;
+        let label = api.get_name_or_last_path_segment(&uri).await;
+        let display = if label.trim().is_empty() {
+            "Android SD/OTG 卡".to_string()
+        } else {
+            format!("SD/OTG ({label})")
+        };
+        let resolved_path =
+            resolve_android_saf_tree_to_path(&uri.uri).unwrap_or(uri.uri);
+        return add_custom_source(state, Some(display), resolved_path).await;
+    }
+    list_cards(state).await
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn pick_android_saf_directory(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<Vec<CardVolume>> {
+    list_cards(state).await
+}
