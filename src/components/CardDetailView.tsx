@@ -1,6 +1,7 @@
 import React from "react";
 import {
   ArrowLeft,
+  ArrowUpFromLine,
   Check,
   Cpu,
   FolderOpen,
@@ -34,8 +35,10 @@ interface CardDetailViewProps {
   lastUsedTargetIds: string[];
   progress: SyncProgress | null;
   fileEvents: FileTransferEvent[];
+  ejecting: boolean;
   onBackHome: () => void;
   onRescan: () => void;
+  onEjectCard: (card: CardVolume) => Promise<void>;
   onToggleTargetSelection: (targetId: string) => void;
   onStartSync: (cardId: string, targetIds: string[]) => Promise<void>;
   onCancelSync: () => Promise<void>;
@@ -52,8 +55,10 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
   lastUsedTargetIds,
   progress,
   fileEvents,
+  ejecting,
   onBackHome,
   onRescan,
+  onEjectCard,
   onToggleTargetSelection,
   onStartSync,
   onCancelSync,
@@ -100,14 +105,30 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
           </div>
         </div>
 
-        <button
-          onClick={onRescan}
-          disabled={scanning}
-          className="self-start sm:self-auto px-3 py-2 rounded-xl bg-white/6 hover:bg-white/12 text-zinc-200 text-xs flex items-center gap-1.5 border border-white/8 transition disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
-          重新扫描 EXIF
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            onClick={onRescan}
+            disabled={scanning}
+            className="px-3 py-2 rounded-xl bg-white/6 hover:bg-white/12 text-zinc-200 text-xs flex items-center gap-1.5 border border-white/8 transition disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
+            重新扫描 EXIF
+          </button>
+          {card.isRemovable && !card.isManual && (
+            <button
+              onClick={() => void onEjectCard(card)}
+              disabled={isRunning || ejecting}
+              className="px-3 py-2 rounded-xl bg-white/8 hover:bg-white/14 text-zinc-100 text-xs flex items-center gap-1.5 border border-white/12 transition disabled:opacity-40"
+            >
+              {ejecting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ArrowUpFromLine className="w-3.5 h-3.5 text-amber-400" />
+              )}
+              安全推出
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Card capacity banner */}

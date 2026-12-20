@@ -1,20 +1,25 @@
 import React from "react";
 import {
   AlertTriangle,
+  ArrowUpFromLine,
   CheckCircle2,
   FolderOpen,
   Gauge,
   HardDrive,
   Home,
+  Loader2,
   Timer,
   XCircle,
 } from "lucide-react";
-import type { StorageTarget, SyncHistoryRecord } from "../types";
+import type { CardVolume, StorageTarget, SyncHistoryRecord } from "../types";
 import { formatBytes, formatSpeed, targetKindLabel } from "../utils/format";
 
 interface SyncSummaryModalProps {
   record: SyncHistoryRecord;
   targets: StorageTarget[];
+  mountedCard: CardVolume | null;
+  ejecting: boolean;
+  onEjectCard: (card: CardVolume) => Promise<void>;
   onOpenFolder: (targetId: string, subpath?: string | null) => Promise<void>;
   onDoneGoHome: () => void;
 }
@@ -22,6 +27,9 @@ interface SyncSummaryModalProps {
 export const SyncSummaryModal: React.FC<SyncSummaryModalProps> = ({
   record,
   targets,
+  mountedCard,
+  ejecting,
+  onEjectCard,
   onOpenFolder,
   onDoneGoHome,
 }) => {
@@ -204,8 +212,26 @@ export const SyncSummaryModal: React.FC<SyncSummaryModalProps> = ({
           )}
         </div>
 
-        {/* Footer CTA: Finish & Return Home */}
-        <div className="px-5 py-4 bg-[#10141c] border-t border-white/8 flex items-center justify-end">
+        {/* Footer CTA: Eject + Finish & Return Home */}
+        <div className="px-5 py-4 bg-[#10141c] border-t border-white/8 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            {mountedCard && mountedCard.isRemovable && !mountedCard.isManual && (
+              <button
+                type="button"
+                onClick={() => void onEjectCard(mountedCard)}
+                disabled={ejecting}
+                className="px-4 py-2.5 rounded-xl bg-white/8 hover:bg-white/14 text-zinc-100 border border-white/12 text-xs font-medium flex items-center gap-1.5 transition disabled:opacity-40"
+              >
+                {ejecting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ArrowUpFromLine className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                安全推出 SD 卡
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={onDoneGoHome}

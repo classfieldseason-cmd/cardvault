@@ -24,6 +24,7 @@ interface CardDetectedModalProps {
   lastUsedTargetIds: string[];
   autoStart: boolean;
   delaySecs: number;
+  manualTrigger?: boolean;
   onStartSync: (cardId: string, targetIds: string[]) => Promise<void>;
   onViewDetails: (cardId: string) => void;
   onGoToTargets: () => void;
@@ -36,6 +37,7 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
   lastUsedTargetIds,
   autoStart,
   delaySecs,
+  manualTrigger = false,
   onStartSync,
   onViewDetails,
   onGoToTargets,
@@ -56,8 +58,9 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
   const [secondsLeft, setSecondsLeft] = useState<number>(
     Math.max(1, delaySecs || 10)
   );
+  const showCountdownSection = !manualTrigger && autoStart;
   const [countdownActive, setCountdownActive] = useState<boolean>(
-    autoStart && initialSelected.length > 0
+    showCountdownSection && initialSelected.length > 0
   );
   const triggeredRef = useRef(false);
 
@@ -129,7 +132,7 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-base font-semibold text-white">
-                  检测到新插入的相机 SD 卡
+                  {manualTrigger ? "快速同步 · 选择目标存储" : "检测到新插入的相机 SD 卡"}
                 </h2>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
                   {card.cameraBrand}
@@ -153,8 +156,8 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
 
         {/* Body */}
         <div className="p-5 space-y-4">
-          {/* Countdown status banner */}
-          {targets.length > 0 && (
+          {/* Countdown status banner (only shown for automatic SD card insert trigger) */}
+          {showCountdownSection && targets.length > 0 && (
             <div
               className={`rounded-xl border px-4 py-3 flex items-center justify-between gap-3 ${
                 countdownActive

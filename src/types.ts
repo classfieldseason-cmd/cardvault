@@ -246,6 +246,7 @@ export interface CardInsertedPayload {
   card: CardVolume;
   autoStart: boolean;
   delaySecs: number;
+  manualTrigger?: boolean;
 }
 
 export interface RemoteDirEntry {

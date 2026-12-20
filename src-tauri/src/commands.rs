@@ -1,5 +1,5 @@
 use crate::detector::{current_platform_name, detect_cards};
-use crate::engine::run_sync_job;
+use crate::engine::{run_sync_job, EVT_CARDS_CHANGED};
 use crate::models::{
     AppConfig, CardScanResult, CardVolume, ConnectionTestResult, CustomSourceEntry,
     MountedVolumeInfo, OpenTargetResult, OrganizerPreviewItem, OrganizerRule, PlatformInfo,
@@ -13,7 +13,7 @@ use crate::storage::build_backend;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -116,6 +116,108 @@ pub async fn remove_custom_source(
     }
     state.save_config().await.map_err(err_str)?;
     list_cards(state).await
+}
+
+/// Safely eject a removable SD card / external volume (macOS diskutil, Windows Shell Eject, Linux gio/umount).
+#[tauri::command]
+pub async fn eject_card(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+) -> CmdResult<Vec<CardVolume>> {
+    if state.is_sync_running().await {
+        return Err("当前有同步任务正在运行，请等待完成或先停止任务后再安全推出".to_string());
+    }
+
+    let card = {
+        let cards = state.detected_cards.read().await;
+        cards.iter().find(|c| c.id == card_id).cloned()
+    }
+    .ok_or_else(|| "未找到该存储卡，可能已经被推出或拔出".to_string())?;
+
+    if card.is_manual || !card.is_removable {
+        return Err("该项是手动添加的本地目录，不是可移动存储卡（可点击移除按钮从列表移除）".to_string());
+    }
+
+    let mount_path = card.mount_path.clone();
+    let card_name = card.name.clone();
+
+    tokio::task::spawn_blocking(move || eject_volume_native(&mount_path, &card_name))
+        .await
+        .map_err(err_str)??;
+
+    {
+        let mut triggered = state.auto_triggered_cards.lock().await;
+        triggered.remove(&card_id);
+    }
+
+    let updated = list_cards(state).await?;
+    let _ = app.emit(EVT_CARDS_CHANGED, &updated);
+    Ok(updated)
+}
+
+fn eject_volume_native(mount_path: &str, card_name: &str) -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("diskutil")
+            .args(["eject", mount_path])
+            .output()
+            .map_err(|e| format!("调用 macOS diskutil 失败：{e}"))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+
+        if detail.to_lowercase().contains("busy") || detail.contains("in use") {
+            return Err(format!(
+                "推出「{card_name}」失败：存储卡正在被访达或其他程序占用，请关闭相关窗口后重试（{detail}）"
+            ));
+        }
+        return Err(format!("推出「{card_name}」失败：{detail}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let drive = mount_path.trim_end_matches('\\');
+        let script = format!(
+            "$shell = New-Object -ComObject Shell.Application; $item = $shell.Namespace(17).ParseName('{}'); if ($null -eq $item) {{ exit 1 }}; $item.InvokeVerb('Eject')",
+            drive.replace('\'', "''")
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| format!("调用 Windows 安全弹出失败：{e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("推出「{card_name}」失败：{stderr}"));
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = (mount_path, card_name);
+        return Err("安卓系统需在通知栏或「系统设置 → 存储」中点击卸载/推出 SD 卡或 USB OTG 设备".to_string());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+    {
+        let output = std::process::Command::new("gio")
+            .args(["mount", "-u", mount_path])
+            .output()
+            .or_else(|_| std::process::Command::new("umount").arg(mount_path).output())
+            .map_err(|e| format!("调用卸载命令失败：{e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(format!("推出「{card_name}」失败：{stderr}"))
+        }
+    }
 }
 
 /// Create a realistic simulated Sony/Fujifilm SD card + local backup vault inside the app data dir

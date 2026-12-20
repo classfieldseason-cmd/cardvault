@@ -68,6 +68,7 @@ export function App() {
   const [summaryRecord, setSummaryRecord] = useState<SyncHistoryRecord | null>(
     null
   );
+  const [ejectingCardId, setEjectingCardId] = useState<string | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -211,8 +212,9 @@ export function App() {
           if (added) {
             setInsertedPrompt({
               card: added,
-              autoStart: config.autoSyncOnInsert,
+              autoStart: false,
               delaySecs: config.autoSyncDelaySecs || 10,
+              manualTrigger: true,
             });
           }
           showToast("已添加存储源目录", "success");
@@ -231,6 +233,21 @@ export function App() {
       showToast("已移除自定义存储源", "info");
     } catch (e) {
       showToast(String(e), "error");
+    }
+  };
+
+  const handleEjectCard = async (card: CardVolume) => {
+    setEjectingCardId(card.id);
+    try {
+      const updated = await api.ejectCard(card.id);
+      setCards(updated);
+      if (detailCardId === card.id) setDetailCardId(null);
+      if (insertedPrompt?.card.id === card.id) setInsertedPrompt(null);
+      showToast(`已安全推出「${card.name}」，现在可以放心拔出存储卡`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setEjectingCardId(null);
     }
   };
 
@@ -525,8 +542,10 @@ export function App() {
               lastUsedTargetIds={config.lastUsedTargetIds ?? []}
               progress={progress}
               fileEvents={fileEvents}
+              ejecting={ejectingCardId === detailCard.id}
               onBackHome={() => setDetailCardId(null)}
               onRescan={() => setScanTick((n) => n + 1)}
+              onEjectCard={handleEjectCard}
               onToggleTargetSelection={handleToggleTargetSelection}
               onStartSync={handleStartSync}
               onCancelSync={handleCancelSync}
@@ -541,6 +560,7 @@ export function App() {
               fileEvents={fileEvents}
               autoSyncOnInsert={config.autoSyncOnInsert}
               isMobile={isMobile}
+              ejectingCardId={ejectingCardId}
               onOpenCardDetail={(id) => {
                 setSelectedTargetIds(defaultTargetSelection(config));
                 setDetailCardId(id);
@@ -548,10 +568,12 @@ export function App() {
               onQuickSyncPrompt={(card) =>
                 setInsertedPrompt({
                   card,
-                  autoStart: config.autoSyncOnInsert,
+                  autoStart: false,
                   delaySecs: config.autoSyncDelaySecs || 10,
+                  manualTrigger: true,
                 })
               }
+              onEjectCard={handleEjectCard}
               onRefreshCards={refreshCards}
               onAddManualFolder={handleAddManualFolder}
               onRemoveManualSource={handleRemoveManualSource}
@@ -618,7 +640,7 @@ export function App() {
         </div>
       </nav>
 
-      {/* Modal 1: SD Card Detected Popup (Multi-Target + Last-Used Default + 10s Auto-Start) */}
+      {/* Modal 1: SD Card Detected / Quick Sync Popup */}
       {insertedPrompt && !isRunning && (
         <CardDetectedModal
           card={insertedPrompt.card}
@@ -626,6 +648,7 @@ export function App() {
           lastUsedTargetIds={config.lastUsedTargetIds ?? []}
           autoStart={insertedPrompt.autoStart}
           delaySecs={insertedPrompt.delaySecs}
+          manualTrigger={insertedPrompt.manualTrigger}
           onStartSync={handleStartSync}
           onViewDetails={(cardId) => {
             setSelectedTargetIds(defaultTargetSelection(config));
@@ -642,6 +665,9 @@ export function App() {
         <SyncSummaryModal
           record={summaryRecord}
           targets={config.targets}
+          mountedCard={cards.find((c) => c.id === summaryRecord.cardId) ?? null}
+          ejecting={ejectingCardId === summaryRecord.cardId}
+          onEjectCard={handleEjectCard}
           onOpenFolder={handleOpenFolder}
           onDoneGoHome={handleDoneGoHome}
         />

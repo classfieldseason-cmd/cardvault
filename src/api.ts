@@ -84,6 +84,10 @@ export const api = {
     return invoke<CardVolume[]>("remove_custom_source", { sourceId });
   },
 
+  async ejectCard(cardId: string): Promise<CardVolume[]> {
+    return invoke<CardVolume[]>("eject_card", { cardId });
+  },
+
   async createDemoWorkspace(): Promise<[CardVolume, StorageTarget]> {
     return invoke<[CardVolume, StorageTarget]>("create_demo_workspace");
   },

@@ -157,6 +157,7 @@ pub fn run() {
             commands::list_cards,
             commands::add_custom_source,
             commands::remove_custom_source,
+            commands::eject_card,
             commands::create_demo_workspace,
             commands::scan_card,
             commands::upsert_target,

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AlertTriangle,
+  ArrowUpFromLine,
   Camera,
   CheckCircle2,
   ChevronRight,
@@ -8,6 +9,7 @@ import {
   FolderOpen,
   FolderPlus,
   History,
+  Loader2,
   MemoryStick,
   Play,
   RefreshCw,
@@ -37,8 +39,10 @@ interface HomeViewProps {
   fileEvents: FileTransferEvent[];
   autoSyncOnInsert: boolean;
   isMobile: boolean;
+  ejectingCardId: string | null;
   onOpenCardDetail: (cardId: string) => void;
   onQuickSyncPrompt: (card: CardVolume) => void;
+  onEjectCard: (card: CardVolume) => Promise<void>;
   onRefreshCards: () => Promise<void>;
   onAddManualFolder: () => Promise<void>;
   onRemoveManualSource: (cardId: string) => Promise<void>;
@@ -55,8 +59,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
   fileEvents,
   autoSyncOnInsert,
   isMobile,
+  ejectingCardId,
   onOpenCardDetail,
   onQuickSyncPrompt,
+  onEjectCard,
   onRefreshCards,
   onAddManualFolder,
   onRemoveManualSource,
@@ -245,18 +251,41 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
                   {/* Card footer actions */}
                   <div className="pt-3 border-t border-white/8 flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onQuickSyncPrompt(card);
-                      }}
-                      disabled={isRunning}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#e89b3c]/16 hover:bg-[#e89b3c]/28 text-amber-200 border border-[#e89b3c]/35 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
-                    >
-                      <Play className="w-3 h-3 fill-current" />
-                      快速同步
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onQuickSyncPrompt(card);
+                        }}
+                        disabled={isRunning || ejectingCardId === card.id}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#e89b3c]/16 hover:bg-[#e89b3c]/28 text-amber-200 border border-[#e89b3c]/35 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        快速同步
+                      </button>
+
+                      {card.isRemovable && !card.isManual && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onEjectCard(card);
+                          }}
+                          disabled={isRunning || ejectingCardId === card.id}
+                          title="安全推出存储卡"
+                          className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-200 hover:text-white border border-white/10 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+                        >
+                          {ejectingCardId === card.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ArrowUpFromLine className="w-3 h-3" />
+                          )}
+                          推出
+                        </button>
+                      )}
+                    </div>
+
                     <span className="text-xs text-zinc-400 group-hover:text-amber-300 flex items-center gap-0.5 transition">
                       进入详情
                       <ChevronRight className="w-4 h-4" />
