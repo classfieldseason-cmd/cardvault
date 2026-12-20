@@ -192,6 +192,7 @@ pub fn run() {
             commands::get_history,
             commands::clear_history,
             commands::open_target_folder,
+            commands::open_local_network_settings,
             commands::pick_android_saf_directory,
         ])
         .run(tauri::generate_context!())

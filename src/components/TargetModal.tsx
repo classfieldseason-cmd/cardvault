@@ -1230,18 +1230,30 @@ export const TargetModal: React.FC<TargetModalProps> = ({
 
               {/* Connection diagnostic card on Step 1 failure */}
               {browseError && (
-                <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3.5 space-y-2 text-xs text-rose-200">
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3.5 space-y-2.5 text-xs text-rose-200">
                   <div className="flex items-start gap-2 font-medium">
                     <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                     <span className="break-all">{browseError}</span>
                   </div>
+                  {browseError.includes("本地网络") && (
+                    <div className="pl-6">
+                      <button
+                        type="button"
+                        onClick={() => api.openLocalNetworkSettings()}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-medium text-xs transition"
+                      >
+                        一键打开 macOS「隐私与安全性 → 本地网络」设置
+                      </button>
+                    </div>
+                  )}
                   <div className="text-[11px] text-rose-200/80 pl-6 space-y-0.5">
                     <div>排查建议：</div>
                     <div>1. 确认设备与 NAS 处于同一 Wi-Fi / 局域网，且 IP 地址填写正确；</div>
-                    <div>2. 确认 NAS 后台已开启对应协议（SMB / FTP / WebDAV）并允许该账号访问；</div>
+                    <div>2. macOS 15+ 需允许 CardVault 访问「本地网络」（系统设置 → 隐私与安全性 → 本地网络）；</div>
+                    <div>3. 确认 NAS 后台已开启对应协议（SMB / FTP / WebDAV）并允许该账号访问；</div>
                     {config.kind === "smb" && (
                       <div>
-                        3. 如果您在 macOS 访达 (Finder) 中已经挂载了该 NAS，也可以直接切到「本地 / 硬盘」选择 `/Volumes/...` 挂载卷，同样稳定高速！
+                        4. 如果您在 macOS 访达 (Finder) 中已经挂载了该 NAS，也可以直接切到「本地 / 硬盘」选择 `/Volumes/...` 挂载卷，同样稳定高速！
                       </div>
                     )}
                   </div>

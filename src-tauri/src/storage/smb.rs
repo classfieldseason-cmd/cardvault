@@ -159,7 +159,63 @@ impl SmbBackend {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_private_lan_host(host: &str) -> bool {
+    let h = host.trim().to_lowercase();
+    h.starts_with("192.168.")
+        || h.starts_with("10.")
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || (h.starts_with("172.")
+            && h.split('.')
+                .nth(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .map(|n| (16..=31).contains(&n))
+                .unwrap_or(false))
+}
+
 fn explain_smb_error(host: &str, port: u16, err: &smb2::Error) -> String {
+    // Inspect ConnectFailed attempts to surface exact OS error kinds (critical for macOS Local Network Privacy!).
+    if let smb2::Error::ConnectFailed { attempts, .. } = err {
+        let kinds: Vec<String> = attempts
+            .iter()
+            .map(|a| match a.error_kind {
+                Some(k) => format!("{} ({:?})", a.addr, k),
+                None => format!("{} (Timeout/Unreachable)", a.addr),
+            })
+            .collect();
+        let detail = kinds.join(", ");
+        let blocked_or_unreachable = attempts.iter().any(|a| {
+            matches!(
+                a.error_kind,
+                Some(
+                    std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::PermissionDenied
+                )
+            )
+        });
+        let refused = attempts
+            .iter()
+            .any(|a| matches!(a.error_kind, Some(std::io::ErrorKind::ConnectionRefused)));
+
+        #[cfg(target_os = "macos")]
+        if blocked_or_unreachable && is_private_lan_host(host) {
+            return format!(
+                "macOS 本地网络权限拦截了到 {host}:{port} 的连接（{detail}）。请在系统弹窗中点击「允许」，或点击下方按钮打开「系统设置 → 隐私与安全性 → 本地网络」并开启 CardVault 开关，然后重试！"
+            );
+        }
+
+        if refused {
+            return format!(
+                "连接 {host}:{port} 被目标主机拒绝（{detail}）。请确认 NAS 后台已开启 SMB 服务且端口号（默认 445）正确。"
+            );
+        }
+        return format!(
+            "无法建立 TCP 连接到 {host}:{port}（{detail}）。请确认设备与 NAS 在同一局域网、NAS 已开启 SMB 服务，且未被系统防火墙或代理软件拦截。"
+        );
+    }
+
     let raw = err.to_string();
     let lower = raw.to_lowercase();
     if lower.contains("logon_failure")

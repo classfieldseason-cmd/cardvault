@@ -563,6 +563,22 @@ pub async fn open_target_folder(
     open_target_destination(&target, subpath.as_deref()).map_err(err_str)
 }
 
+#[tauri::command]
+pub async fn open_local_network_settings() -> CmdResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.Privacy-Settings.extension?Privacy_LocalNetwork")
+            .status()
+            .map_err(err_str)?;
+        return Ok(status.success());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
 #[cfg(target_os = "android")]
 fn resolve_android_saf_tree_to_path(uri: &str) -> Option<String> {
     // Convert standard ExternalStorageProvider tree URIs:

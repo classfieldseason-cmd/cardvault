@@ -191,6 +191,11 @@ export const api = {
     });
   },
 
+  async openLocalNetworkSettings(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("open_local_network_settings");
+  },
+
   async pickFolderDialog(title: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     const selected = await openDialog({

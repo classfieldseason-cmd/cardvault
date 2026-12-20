@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>影匣 CardVault 需要访问本地网络以连接您的局域网 NAS（飞牛 fnOS、群晖、威联通等 SMB / FTP / WebDAV 服务），实现相机 SD 卡自动转存与整理。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_smb._tcp</string>
+    <string>_ftp._tcp</string>
+    <string>_webdav._tcp</string>
+    <string>_webdavs._tcp</string>
+  </array>
+</dict>
+</plist>
