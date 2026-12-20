@@ -1,6 +1,6 @@
-use crate::models::ConnectionTestResult;
+use crate::models::{ConnectionTestResult, RemoteBrowseResult, RemoteDirEntry};
 use crate::organizer::normalize_rel_path;
-use crate::storage::{ProgressCallback, StorageBackend, UploadOutcome};
+use crate::storage::{parent_of_rel_path, ProgressCallback, StorageBackend, UploadOutcome};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-const COPY_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB chunks for smooth live progress
+const COPY_CHUNK_SIZE: usize = 512 * 1024;
 
 /// Handles both Local/External Drive targets and Third-Party Mounted Cloud Drives
 /// (CloudDrive2, Alist mount, Rclone mount, RaiDrive, iCloud/OneDrive sync folders).
@@ -63,6 +63,9 @@ impl LocalBackend {
     /// Guard against writing to an unmounted cloud-drive stub directory (e.g., an empty `/Volumes/CloudDrive` folder
     /// left behind after CloudDrive2 / Rclone / Alist disconnected).
     fn check_mount_health(&self) -> Result<String> {
+        if self.mount_root.as_os_str().is_empty() {
+            bail!("请先选择挂载根目录或本地目录");
+        }
         if !self.mount_root.exists() {
             bail!(
                 "挂载根目录不存在：{}（请确认第三方网盘挂载工具如 CloudDrive2 / Rclone / Alist 已启动并挂载）",
@@ -70,48 +73,52 @@ impl LocalBackend {
             );
         }
         if !self.mount_root.is_dir() {
-            bail!("挂载路径不是目录：{}", self.mount_root.display());
+            bail!("路径不是有效文件夹：{}", self.mount_root.display());
         }
 
         if !self.is_cloud_mount || !self.verify_mount_health {
             return Ok(format!("目录可访问：{}", self.effective_root.display()));
         }
 
-        // Sync folders (iCloud / OneDrive / Baidu sync folder) share the host filesystem device,
-        // so only require device-boundary check for actual virtual mount providers.
         let requires_mount_boundary = !matches!(self.provider.as_str(), "sync_folder");
 
         #[cfg(unix)]
         if requires_mount_boundary {
             use std::os::unix::fs::MetadataExt;
             let root_meta = std::fs::metadata(&self.mount_root)?;
-            if let Some(parent) = self.mount_root.parent() {
-                if let Ok(parent_meta) = std::fs::metadata(parent) {
-                    if root_meta.dev() != parent_meta.dev() {
-                        return Ok(format!(
-                            "已验证独立挂载点 (dev={})：{}",
-                            root_meta.dev(),
-                            self.mount_root.display()
-                        ));
-                    }
-                    // If dev matches parent (e.g. FUSE subpath inside a mount), check non-empty mount root
-                    // so we still catch an empty unmounted stub directory.
-                    let has_entries = std::fs::read_dir(&self.mount_root)
-                        .map(|mut rd| rd.next().is_some())
-                        .unwrap_or(false);
-                    if !has_entries {
-                        bail!(
-                            "检测到挂载点 {} 与宿主磁盘处于同一设备且为空目录，可能尚未挂载（已拦截以防误写入本地磁盘）。如为本地同步盘，请切换类型为「网盘本地同步目录」或关闭挂载健康检测。",
-                            self.mount_root.display()
-                        );
-                    }
+            let host_root_dev = std::fs::metadata("/").map(|m| m.dev()).ok();
+
+            // If this path lives on a different device than `/` (e.g. FUSE / SMB / CloudDrive2 / external disk),
+            // it is definitely a real mounted filesystem!
+            if let Some(sys_dev) = host_root_dev {
+                if root_meta.dev() != sys_dev {
+                    return Ok(format!(
+                        "已验证独立挂载卷 (dev={})：{}",
+                        root_meta.dev(),
+                        self.mount_root.display()
+                    ));
                 }
+            }
+
+            // Same device as `/`: only block if it's an empty stub right inside `/Volumes` or `/mnt`,
+            // which is the classic macOS/Linux disconnected mount stub pattern.
+            let path_str = self.mount_root.to_string_lossy();
+            let looks_like_mount_stub_parent =
+                path_str.starts_with("/Volumes/") || path_str.starts_with("/mnt/");
+            let has_entries = std::fs::read_dir(&self.mount_root)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false);
+
+            if looks_like_mount_stub_parent && !has_entries {
+                bail!(
+                    "检测到 {} 与系统盘在同一设备且为空目录，可能网盘挂载已断开（已拦截防误写入系统盘）。请先启动 CloudDrive2/Rclone 挂载，或关闭「挂载点防误写保护」。",
+                    self.mount_root.display()
+                );
             }
         }
 
         #[cfg(windows)]
         if requires_mount_boundary {
-            // Confirm directory listing succeeds on the mounted drive letter / UNC mount.
             std::fs::read_dir(&self.mount_root).with_context(|| {
                 format!(
                     "无法读取挂载目录 {}，请确认 CloudDrive2 / RaiDrive / Rclone 挂载正常",
@@ -121,7 +128,7 @@ impl LocalBackend {
         }
 
         Ok(format!(
-            "网盘挂载点状态正常 ({})：{}",
+            "挂载目录状态正常 ({})：{}",
             self.provider,
             self.effective_root.display()
         ))
@@ -133,6 +140,15 @@ impl LocalBackend {
             self.effective_root.clone()
         } else {
             self.effective_root.join(cleaned)
+        }
+    }
+
+    fn resolve_browse_abs(&self, browse_path: &str) -> PathBuf {
+        let cleaned = normalize_rel_path(browse_path);
+        if cleaned.is_empty() {
+            self.mount_root.clone()
+        } else {
+            self.mount_root.join(cleaned)
         }
     }
 }
@@ -153,7 +169,6 @@ impl StorageBackend for LocalBackend {
             }
         };
 
-        // Ensure effective root exists & is writable via a tiny probe file.
         if let Err(err) = fs::create_dir_all(&self.effective_root).await {
             return Ok(ConnectionTestResult {
                 ok: false,
@@ -173,9 +188,9 @@ impl StorageBackend for LocalBackend {
                     ok: true,
                     latency_ms: started.elapsed().as_millis() as u64,
                     message: if self.is_cloud_mount {
-                        "网盘挂载连接测试通过，读写正常".to_string()
+                        "网盘挂载目录连接成功，读写权限正常".to_string()
                     } else {
-                        "本地/外置目录读写正常".to_string()
+                        "本地/外置目录连接成功，读写权限正常".to_string()
                     },
                     details: Some(health_msg),
                 })
@@ -183,10 +198,67 @@ impl StorageBackend for LocalBackend {
             Err(err) => Ok(ConnectionTestResult {
                 ok: false,
                 latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("目录不可写：{}", err),
+                message: format!("目录无写入权限：{}", err),
                 details: Some(self.effective_root.display().to_string()),
             }),
         }
+    }
+
+    async fn browse_directories(&self, browse_path: &str) -> Result<RemoteBrowseResult> {
+        let started = Instant::now();
+        self.check_mount_health()?;
+        let clean = normalize_rel_path(browse_path);
+        let abs = self.resolve_browse_abs(&clean);
+        if !abs.exists() {
+            bail!("目录不存在：{}", abs.display());
+        }
+
+        let mut entries = Vec::new();
+        let mut rd = fs::read_dir(&abs)
+            .await
+            .with_context(|| format!("读取目录失败：{}", abs.display()))?;
+        while let Some(entry) = rd.next_entry().await? {
+            let file_type = match entry.file_type().await {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "$RECYCLE.BIN" || name == "System Volume Information"
+            {
+                continue;
+            }
+            let child_path = if clean.is_empty() {
+                name.clone()
+            } else {
+                format!("{clean}/{name}")
+            };
+            entries.push(RemoteDirEntry {
+                name,
+                path: child_path,
+                is_share: false,
+                comment: None,
+            });
+        }
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        Ok(RemoteBrowseResult {
+            current_path: clean.clone(),
+            parent_path: parent_of_rel_path(&clean),
+            entries,
+            latency_ms: started.elapsed().as_millis() as u64,
+            hint: Some(abs.display().to_string()),
+        })
+    }
+
+    async fn create_browse_dir(&self, browse_path: &str) -> Result<()> {
+        self.check_mount_health()?;
+        let abs = self.resolve_browse_abs(browse_path);
+        fs::create_dir_all(&abs)
+            .await
+            .with_context(|| format!("创建文件夹失败：{}", abs.display()))
     }
 
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()> {
@@ -284,11 +356,9 @@ impl StorageBackend for LocalBackend {
             })?;
         }
 
-        // Preserve capture/file modification timestamp best-effort.
         let ft = filetime::FileTime::from_unix_time(mtime_secs, 0);
         let _ = filetime::set_file_mtime(&dest_abs, ft);
 
-        // Optional SHA-256 post-copy integrity verification.
         let mut verified = false;
         if let Some(expected_hasher) = src_hasher {
             let expected = hex::encode(expected_hasher.finalize());
@@ -333,7 +403,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn local_backend_copies_and_verifies_sha256() {
+    async fn local_backend_copies_browses_and_verifies_sha256() {
         let src_dir = tempdir().unwrap();
         let dst_dir = tempdir().unwrap();
         let src_file = src_dir.path().join("DSC0001.ARW");
@@ -342,6 +412,10 @@ mod tests {
         let backend = LocalBackend::new_local(dst_dir.path().to_string_lossy().to_string());
         let test_res = backend.test_connection().await.unwrap();
         assert!(test_res.ok);
+
+        backend.create_browse_dir("CameraBackup").await.unwrap();
+        let browse = backend.browse_directories("").await.unwrap();
+        assert!(browse.entries.iter().any(|e| e.name == "CameraBackup"));
 
         let progressed = Arc::new(AtomicU64::new(0));
         let p_clone = progressed.clone();

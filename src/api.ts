@@ -8,10 +8,12 @@ import type {
   CardVolume,
   ConnectionTestResult,
   FileTransferEvent,
+  MountedVolumeInfo,
   OpenTargetResult,
   OrganizerPreviewItem,
   OrganizerRule,
   PlatformInfo,
+  RemoteBrowseResult,
   StorageTarget,
   SyncHistoryRecord,
   SyncProgress,
@@ -103,6 +105,22 @@ export const api = {
 
   async testTargetConnection(target: StorageTarget): Promise<ConnectionTestResult> {
     return invoke<ConnectionTestResult>("test_target_connection", { target });
+  },
+
+  async browseTargetDirectories(
+    target: StorageTarget,
+    path: string
+  ): Promise<RemoteBrowseResult> {
+    return invoke<RemoteBrowseResult>("browse_target_directories", { target, path });
+  },
+
+  async createTargetDirectory(target: StorageTarget, path: string): Promise<void> {
+    return invoke<void>("create_target_directory", { target, path });
+  },
+
+  async listMountedVolumes(): Promise<MountedVolumeInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<MountedVolumeInfo[]>("list_mounted_volumes");
   },
 
   async clearTargetLedger(targetId: string): Promise<void> {

@@ -3,7 +3,7 @@ pub mod local;
 pub mod smb;
 pub mod webdav;
 
-use crate::models::{ConnectionTestResult, StorageTarget, TargetConfig};
+use crate::models::{ConnectionTestResult, RemoteBrowseResult, StorageTarget, TargetConfig};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::path::Path;
@@ -19,18 +19,80 @@ pub struct UploadOutcome {
     pub verified: bool,
 }
 
+/// Normalize a user-entered host string (strips smb://, ftp://, ftps://, http://, \\, trailing paths)
+/// and extracts an embedded `:port` if present.
+pub fn parse_clean_host_port(raw_host: &str, fallback_port: u16) -> (String, u16) {
+    let mut s = raw_host.trim().to_string();
+    for prefix in ["smb://", "SMB://", "ftp://", "FTP://", "ftps://", "FTPS://", "http://", "https://"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    s = s.trim_start_matches('\\').trim_start_matches('/').to_string();
+    // Drop optional user@ prefix if pasted from URI
+    if let Some((_, after_at)) = s.rsplit_once('@') {
+        s = after_at.to_string();
+    }
+    // Drop anything after first slash or backslash (path/share suffix)
+    if let Some((before_slash, _)) = s.split_once('/') {
+        s = before_slash.to_string();
+    }
+    if let Some((before_bslash, _)) = s.split_once('\\') {
+        s = before_bslash.to_string();
+    }
+    s = s.trim().to_string();
+
+    // Handle [IPv6]:port or host:port
+    if s.starts_with('[') {
+        if let Some((addr, port_str)) = s.rsplit_once("]:") {
+            if let Ok(p) = port_str.parse::<u16>() {
+                return (format!("{addr}]"), p);
+            }
+        }
+        return (s, fallback_port);
+    }
+
+    if let Some((host_part, port_str)) = s.rsplit_once(':') {
+        if !host_part.contains(':') {
+            if let Ok(p) = port_str.parse::<u16>() {
+                return (host_part.trim().to_string(), p);
+            }
+        }
+    }
+
+    (s, fallback_port)
+}
+
+pub fn parent_of_rel_path(rel: &str) -> Option<String> {
+    let clean = rel.trim_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    match clean.rsplit_once('/') {
+        Some((parent, _)) => Some(parent.to_string()),
+        None => Some(String::new()),
+    }
+}
+
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
     /// Test connectivity / mount health and return latency + diagnostic details.
     async fn test_connection(&self) -> Result<ConnectionTestResult>;
 
-    /// Ensure relative directory (forward-slash separated) exists on destination.
+    /// Browse subdirectories at `browse_path` (relative to server/mount root) so users can visually pick folders.
+    async fn browse_directories(&self, browse_path: &str) -> Result<RemoteBrowseResult>;
+
+    /// Create a new folder at `browse_path` (relative to server/mount root) from the directory browser.
+    async fn create_browse_dir(&self, browse_path: &str) -> Result<()>;
+
+    /// Ensure relative directory (forward-slash separated) exists under the configured target root.
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()>;
 
     /// Check whether a file already exists on the destination (optionally matching size).
     async fn file_exists(&self, rel_path: &str, expected_size: u64) -> Result<bool>;
 
-    /// Upload/copy a local file to `rel_dest_path` (relative to the target's base root).
+    /// Upload/copy a local file to `rel_dest_path` (relative to the target's configured base root).
     async fn upload_file(
         &self,
         local_path: &Path,
@@ -87,6 +149,7 @@ pub fn build_backend(target: &StorageTarget) -> Result<Box<dyn StorageBackend>> 
             password,
             use_tls,
             passive_mode,
+            accept_invalid_certs,
         } => Ok(Box::new(ftp::FtpBackend::new(
             host.clone(),
             *port,
@@ -95,6 +158,7 @@ pub fn build_backend(target: &StorageTarget) -> Result<Box<dyn StorageBackend>> 
             password.clone(),
             *use_tls,
             *passive_mode,
+            *accept_invalid_certs,
         ))),
         TargetConfig::WebDav {
             endpoint,
@@ -109,5 +173,26 @@ pub fn build_backend(target: &StorageTarget) -> Result<Box<dyn StorageBackend>> 
             password.clone(),
             *accept_invalid_certs,
         )?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_pasted_smb_and_ftp_hosts() {
+        assert_eq!(
+            parse_clean_host_port("smb://192.168.1.88/Photos", 445),
+            ("192.168.1.88".to_string(), 445)
+        );
+        assert_eq!(
+            parse_clean_host_port(r"\\192.168.1.88\Photos", 445),
+            ("192.168.1.88".to_string(), 445)
+        );
+        assert_eq!(
+            parse_clean_host_port("ftp://user@nas.local:2121/Backup", 21),
+            ("nas.local".to_string(), 2121)
+        );
     }
 }

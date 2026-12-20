@@ -2,8 +2,8 @@ use crate::detector::{current_platform_name, detect_cards};
 use crate::engine::run_sync_job;
 use crate::models::{
     AppConfig, CardScanResult, CardVolume, ConnectionTestResult, CustomSourceEntry,
-    OpenTargetResult, OrganizerPreviewItem, OrganizerRule, PlatformInfo, StorageTarget,
-    SyncHistoryRecord, SyncProgress, TargetConfig,
+    MountedVolumeInfo, OpenTargetResult, OrganizerPreviewItem, OrganizerRule, PlatformInfo,
+    RemoteBrowseResult, StorageTarget, SyncHistoryRecord, SyncProgress, TargetConfig,
 };
 use crate::opener::open_target_destination;
 use crate::organizer::preview_organizer_rule;
@@ -306,6 +306,168 @@ pub async fn toggle_target(
 pub async fn test_target_connection(target: StorageTarget) -> CmdResult<ConnectionTestResult> {
     let backend = build_backend(&target).map_err(err_str)?;
     backend.test_connection().await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn browse_target_directories(
+    target: StorageTarget,
+    path: String,
+) -> CmdResult<RemoteBrowseResult> {
+    let backend = build_backend(&target).map_err(err_str)?;
+    backend.browse_directories(&path).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn create_target_directory(
+    target: StorageTarget,
+    path: String,
+) -> CmdResult<()> {
+    let backend = build_backend(&target).map_err(err_str)?;
+    backend.create_browse_dir(&path).await.map_err(err_str)
+}
+
+/// Discover mounted non-system volumes (external SSDs, CloudDrive2 / Alist / Rclone mounts, Finder SMB shares)
+/// so beginners can pick a mounted cloud drive or NAS share with a single click.
+#[tauri::command]
+pub async fn list_mounted_volumes() -> CmdResult<Vec<MountedVolumeInfo>> {
+    tokio::task::spawn_blocking(collect_mounted_volumes)
+        .await
+        .map_err(err_str)
+}
+
+fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
+    let mut volumes: Vec<MountedVolumeInfo> = Vec::new();
+    #[cfg(not(target_os = "android"))]
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    #[cfg(not(target_os = "android"))]
+    {
+        use sysinfo::Disks;
+        let disks = Disks::new_with_refreshed_list();
+        for disk in disks.list() {
+            let mp = disk.mount_point();
+            let mp_str = mp.to_string_lossy().to_string();
+            #[cfg(target_os = "macos")]
+            let is_sys = mp_str == "/"
+                || mp_str.starts_with("/System")
+                || mp_str.starts_with("/private")
+                || mp_str.starts_with("/dev")
+                || mp_str.contains("com.apple.")
+                || mp_str.ends_with("/Macintosh HD");
+            #[cfg(target_os = "windows")]
+            let is_sys = mp_str.to_uppercase() == "C:\\" || mp_str.to_uppercase() == "C:";
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let is_sys = mp_str == "/"
+                || mp_str.starts_with("/boot")
+                || mp_str.starts_with("/proc")
+                || mp_str.starts_with("/sys");
+
+            if is_sys || !seen.insert(mp_str.clone()) {
+                continue;
+            }
+            let fs_name = disk.file_system().to_string_lossy().to_string();
+            let raw_name = disk.name().to_string_lossy().trim().to_string();
+            let name = if raw_name.is_empty() {
+                mp.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| mp_str.clone())
+            } else {
+                raw_name
+            };
+            let fs_lower = fs_name.to_lowercase();
+            let name_lower = name.to_lowercase();
+            let likely_cloud_or_nas = fs_lower.contains("smb")
+                || fs_lower.contains("nfs")
+                || fs_lower.contains("fuse")
+                || fs_lower.contains("webdav")
+                || fs_lower.contains("macfuse")
+                || name_lower.contains("cloud")
+                || name_lower.contains("alist")
+                || name_lower.contains("rclone")
+                || name_lower.contains("nas");
+
+            volumes.push(MountedVolumeInfo {
+                name,
+                path: mp_str,
+                file_system: fs_name,
+                total_bytes: disk.total_space(),
+                available_bytes: disk.available_space(),
+                likely_cloud_or_nas,
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if let Ok(target) = fs::read_link(&path) {
+                    if target == std::path::Path::new("/") {
+                        continue;
+                    }
+                }
+                let mp_str = path.to_string_lossy().to_string();
+                if !seen.insert(mp_str.clone()) {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| mp_str.clone());
+                let nl = name.to_lowercase();
+                volumes.push(MountedVolumeInfo {
+                    likely_cloud_or_nas: nl.contains("cloud")
+                        || nl.contains("alist")
+                        || nl.contains("rclone")
+                        || nl.contains("nas"),
+                    name,
+                    path: mp_str,
+                    file_system: "Mounted".to_string(),
+                    total_bytes: 0,
+                    available_bytes: 0,
+                });
+            }
+        }
+        // Also surface common macOS CloudStorage sync folders (iCloud / OneDrive / Google Drive)
+        if let Ok(home) = std::env::var("HOME") {
+            let cloud_storage = PathBuf::from(home).join("Library/CloudStorage");
+            if let Ok(entries) = fs::read_dir(&cloud_storage) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let mp_str = path.to_string_lossy().to_string();
+                    if !seen.insert(mp_str.clone()) {
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "CloudStorage".to_string());
+                    volumes.push(MountedVolumeInfo {
+                        name,
+                        path: mp_str,
+                        file_system: "CloudSync".to_string(),
+                        total_bytes: 0,
+                        available_bytes: 0,
+                        likely_cloud_or_nas: true,
+                    });
+                }
+            }
+        }
+    }
+
+    volumes.sort_by(|a, b| {
+        b.likely_cloud_or_nas
+            .cmp(&a.likely_cloud_or_nas)
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    volumes
 }
 
 #[tauri::command]

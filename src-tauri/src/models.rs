@@ -228,6 +228,8 @@ pub enum TargetConfig {
         use_tls: bool,
         #[serde(rename = "passiveMode")]
         passive_mode: bool,
+        #[serde(rename = "acceptInvalidCerts", default = "default_true")]
+        accept_invalid_certs: bool,
     },
     /// Pure-Rust WebDAV (HTTP/HTTPS) — ideal for 飞牛 fnOS / 群晖 / Alist / 坚果云 / Nextcloud.
     WebDav {
@@ -435,4 +437,42 @@ pub struct PlatformInfo {
     pub is_mobile: bool,
     pub app_version: String,
     pub data_dir: String,
+}
+
+/// A folder or SMB share returned by the visual remote directory browser.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirEntry {
+    pub name: String,
+    /// Path relative to the server/mount root (for SMB: "Share" or "Share/sub/dir").
+    pub path: String,
+    pub is_share: bool,
+    pub comment: Option<String>,
+}
+
+/// Response of browsing a storage target's remote/mounted directory tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBrowseResult {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<RemoteDirEntry>,
+    pub latency_ms: u64,
+    pub hint: Option<String>,
+}
+
+/// Detected mounted volume (external drive, CloudDrive2/Rclone/Alist mount, or mounted SMB share).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountedVolumeInfo {
+    pub name: String,
+    pub path: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub likely_cloud_or_nas: bool,
+}
+
+fn default_true() -> bool {
+    true
 }

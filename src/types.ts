@@ -114,6 +114,7 @@ export type TargetConfig =
       password: string;
       useTls: boolean;
       passiveMode: boolean;
+      acceptInvalidCerts?: boolean;
     }
   | {
       kind: "web_dav";
@@ -244,4 +245,28 @@ export interface AutoSyncCountdownPayload {
   cardName: string;
   cameraBrand: string;
   secondsLeft: number;
+}
+
+export interface RemoteDirEntry {
+  name: string;
+  path: string;
+  isShare: boolean;
+  comment: string | null;
+}
+
+export interface RemoteBrowseResult {
+  currentPath: string;
+  parentPath: string | null;
+  entries: RemoteDirEntry[];
+  latencyMs: number;
+  hint: string | null;
+}
+
+export interface MountedVolumeInfo {
+  name: string;
+  path: string;
+  fileSystem: string;
+  totalBytes: number;
+  availableBytes: number;
+  likelyCloudOrNas: boolean;
 }

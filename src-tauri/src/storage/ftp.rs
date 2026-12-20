@@ -1,13 +1,22 @@
-use crate::models::ConnectionTestResult;
+use crate::models::{ConnectionTestResult, RemoteBrowseResult, RemoteDirEntry};
 use crate::organizer::normalize_rel_path;
-use crate::storage::{ProgressCallback, StorageBackend, UploadOutcome};
+use crate::storage::{
+    parent_of_rel_path, parse_clean_host_port, ProgressCallback, StorageBackend, UploadOutcome,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use suppaftp::list::File as FtpListFile;
 use suppaftp::tokio::{AsyncFtpStream, AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::tokio_rustls::rustls;
+use suppaftp::tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use suppaftp::tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use suppaftp::tokio_rustls::rustls::{DigitallySignedStruct, SignatureScheme};
 use suppaftp::tokio_rustls::TlsConnector as RustlsTlsConnector;
 use suppaftp::types::FileType;
 use suppaftp::Mode;
@@ -17,8 +26,57 @@ use tokio_util::sync::CancellationToken;
 
 const FTP_CHUNK_SIZE: usize = 256 * 1024;
 
+/// Permissive certificate verifier for LAN NAS FTPS servers using self-signed certificates.
+#[derive(Debug)]
+struct LanSelfSignedCertVerifier;
+
+impl ServerCertVerifier for LanSelfSignedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
 /// Pure-Rust FTP / FTPS (Explicit TLS via rustls) storage adapter.
-/// Works natively on macOS, Windows, and Android.
 pub struct FtpBackend {
     host: String,
     port: u16,
@@ -27,6 +85,7 @@ pub struct FtpBackend {
     password: String,
     use_tls: bool,
     passive_mode: bool,
+    accept_invalid_certs: bool,
 }
 
 enum ConnectedFtp {
@@ -43,10 +102,13 @@ impl FtpBackend {
         password: String,
         use_tls: bool,
         passive_mode: bool,
+        accept_invalid_certs: bool,
     ) -> Self {
+        let default_port = if port == 0 { 21 } else { port };
+        let (clean_host, resolved_port) = parse_clean_host_port(&host, default_port);
         Self {
-            host: host.trim().to_string(),
-            port: if port == 0 { 21 } else { port },
+            host: clean_host,
+            port: resolved_port,
             base_path: normalize_rel_path(&base_path),
             username: if username.trim().is_empty() {
                 "anonymous".to_string()
@@ -56,6 +118,7 @@ impl FtpBackend {
             password,
             use_tls,
             passive_mode,
+            accept_invalid_certs,
         }
     }
 
@@ -71,7 +134,7 @@ impl FtpBackend {
 
     async fn connect(&self) -> Result<ConnectedFtp> {
         if self.host.is_empty() {
-            bail!("FTP 服务器地址不能为空");
+            bail!("请填写 FTP 服务器 IP 或主机名");
         }
         let addr = format!("{}:{}", self.host, self.port);
         let mode = if self.passive_mode {
@@ -81,30 +144,40 @@ impl FtpBackend {
         };
 
         if self.use_tls {
-            let root_store = rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            );
             #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow!("初始化 FTPS TLS 配置失败: {}", e))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("初始化 FTPS TLS 配置失败: {}", e))?;
+
+            let tls_cfg = if self.accept_invalid_certs {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(LanSelfSignedCertVerifier))
+                    .with_no_client_auth()
+            } else {
+                let root_store = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+                builder
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth()
+            };
+
             let connector =
                 AsyncRustlsConnector::from(RustlsTlsConnector::from(Arc::new(tls_cfg)));
 
             let stream = AsyncRustlsFtpStream::connect(&addr)
                 .await
-                .map_err(|e| anyhow!("FTPS 连接 {} 失败: {}", addr, e))?;
+                .map_err(|e| anyhow!("无法连接 FTPS ({addr})：{e}。请确认 NAS 已开启 FTP 服务及端口正确。"))?;
             let mut stream = stream
                 .into_secure(connector, &self.host)
                 .await
-                .map_err(|e| anyhow!("FTPS TLS 握手失败: {}", e))?;
+                .map_err(|e| anyhow!("FTPS TLS 握手失败：{e}。如果 NAS 未开启 TLS 加密，请关闭「启用 FTPS」开关。"))?;
             stream
                 .login(&self.username, &self.password)
                 .await
-                .map_err(|e| anyhow!("FTPS 登录失败: {}", e))?;
+                .map_err(|e| anyhow!("FTPS 登录失败（请检查账号和密码）：{e}"))?;
             stream.set_mode(mode);
             stream
                 .transfer_type(FileType::Binary)
@@ -114,11 +187,11 @@ impl FtpBackend {
         } else {
             let mut stream = AsyncFtpStream::connect(&addr)
                 .await
-                .map_err(|e| anyhow!("FTP 连接 {} 失败: {}", addr, e))?;
+                .map_err(|e| anyhow!("无法连接 FTP ({addr})：{e}。请确认 NAS 已开启 FTP 服务且在同一局域网。"))?;
             stream
                 .login(&self.username, &self.password)
                 .await
-                .map_err(|e| anyhow!("FTP 登录失败: {}", e))?;
+                .map_err(|e| anyhow!("FTP 登录失败（请检查账号和密码；部分 NAS 强制要求 FTPS 加密可尝试勾选 FTPS）：{e}"))?;
             stream.set_mode(mode);
             stream
                 .transfer_type(FileType::Binary)
@@ -129,11 +202,107 @@ impl FtpBackend {
     }
 }
 
+fn parse_ftp_directory_lines(lines: &[String], parent: &str) -> Vec<RemoteDirEntry> {
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("total ") {
+            continue;
+        }
+
+        let mut dir_name: Option<String> = None;
+
+        // 1. Try MLSD format (`type=dir;... name`)
+        if trimmed.contains("type=") {
+            if let Some((facts, name)) = trimmed.split_once(' ') {
+                let lower = facts.to_lowercase();
+                if lower.contains("type=dir") {
+                    dir_name = Some(name.trim().to_string());
+                }
+            }
+        }
+
+        // 2. Try suppaftp built-in POSIX / DOS parser
+        if dir_name.is_none() {
+            if let Ok(parsed) = FtpListFile::from_str(trimmed) {
+                if parsed.is_directory() {
+                    dir_name = Some(parsed.name().to_string());
+                }
+            }
+        }
+
+        // 3. Fallback for POSIX `drwxr-xr-x ... <name>` lines with Chinese dates/spaces
+        if dir_name.is_none() && trimmed.starts_with('d') {
+            let parts: Vec<&str> = trimmed.splitn(9, char::is_whitespace).collect();
+            if parts.len() == 9 {
+                let name = parts[8].trim();
+                if !name.is_empty() {
+                    dir_name = Some(name.to_string());
+                }
+            }
+        }
+
+        if let Some(name) = dir_name {
+            if name == "."
+                || name == ".."
+                || name.starts_with('.')
+                || name == "@eaDir"
+                || name == "#recycle"
+            {
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let full = if parent.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent}/{name}")
+            };
+            dirs.push(RemoteDirEntry {
+                name,
+                path: full,
+                is_share: false,
+                comment: None,
+            });
+        }
+    }
+
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs
+}
+
 impl ConnectedFtp {
     async fn pwd(&mut self) -> Result<String> {
         match self {
             ConnectedFtp::Plain(s) => s.pwd().await.map_err(|e| anyhow!("{e}")),
             ConnectedFtp::Tls(s) => s.pwd().await.map_err(|e| anyhow!("{e}")),
+        }
+    }
+
+    async fn cwd(&mut self, dir: &str) -> Result<()> {
+        match self {
+            ConnectedFtp::Plain(s) => s.cwd(dir).await.map_err(|e| anyhow!("{e}")),
+            ConnectedFtp::Tls(s) => s.cwd(dir).await.map_err(|e| anyhow!("{e}")),
+        }
+    }
+
+    async fn list_current_raw(&mut self) -> Result<Vec<String>> {
+        // Prefer MLSD where supported, fall back cleanly to LIST.
+        let mlsd_res = match self {
+            ConnectedFtp::Plain(s) => s.mlsd(None).await,
+            ConnectedFtp::Tls(s) => s.mlsd(None).await,
+        };
+        if let Ok(lines) = mlsd_res {
+            if !lines.is_empty() {
+                return Ok(lines);
+            }
+        }
+        match self {
+            ConnectedFtp::Plain(s) => s.list(None).await.map_err(|e| anyhow!("{e}")),
+            ConnectedFtp::Tls(s) => s.list(None).await.map_err(|e| anyhow!("{e}")),
         }
     }
 
@@ -258,11 +427,11 @@ impl StorageBackend for FtpBackend {
                     ok: true,
                     latency_ms: started.elapsed().as_millis() as u64,
                     message: if self.use_tls {
-                        "FTPS (Explicit TLS) 登录成功".to_string()
+                        "FTPS (TLS) 连接与登录成功".to_string()
                     } else {
-                        "FTP 登录与目录检测成功".to_string()
+                        "FTP 连接与登录成功".to_string()
                     },
-                    details: Some(format!("{}:{} · 当前目录 {}", self.host, self.port, pwd)),
+                    details: Some(format!("{}:{} · 根目录 {}", self.host, self.port, pwd)),
                 })
             }
             Err(err) => Ok(ConnectionTestResult {
@@ -272,6 +441,47 @@ impl StorageBackend for FtpBackend {
                 details: Some(format!("{}:{}", self.host, self.port)),
             }),
         }
+    }
+
+    async fn browse_directories(&self, browse_path: &str) -> Result<RemoteBrowseResult> {
+        let started = Instant::now();
+        let clean = normalize_rel_path(browse_path);
+        let mut ftp = self.connect().await?;
+        let target_dir = if clean.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{clean}")
+        };
+        if let Err(err) = ftp.cwd(&target_dir).await {
+            // Some FTP servers chroot relative to user's home without leading slash
+            if !clean.is_empty() {
+                ftp.cwd(&clean)
+                    .await
+                    .map_err(|_| anyhow!("进入 FTP 目录「{target_dir}」失败：{err}"))?;
+            }
+        }
+        let raw_lines = ftp.list_current_raw().await?;
+        ftp.quit().await;
+
+        let entries = parse_ftp_directory_lines(&raw_lines, &clean);
+        Ok(RemoteBrowseResult {
+            parent_path: parent_of_rel_path(&clean),
+            current_path: clean.clone(),
+            entries,
+            latency_ms: started.elapsed().as_millis() as u64,
+            hint: Some(format!("ftp://{}:{}/{clean}", self.host, self.port)),
+        })
+    }
+
+    async fn create_browse_dir(&self, browse_path: &str) -> Result<()> {
+        let clean = normalize_rel_path(browse_path);
+        if clean.is_empty() {
+            bail!("目录名不能为空");
+        }
+        let mut ftp = self.connect().await?;
+        let res = ftp.mkdir_recursive(&clean).await;
+        ftp.quit().await;
+        res
     }
 
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()> {

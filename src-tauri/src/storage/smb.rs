@@ -1,6 +1,8 @@
-use crate::models::ConnectionTestResult;
+use crate::models::{ConnectionTestResult, RemoteBrowseResult, RemoteDirEntry};
 use crate::organizer::normalize_rel_path;
-use crate::storage::{ProgressCallback, StorageBackend, UploadOutcome};
+use crate::storage::{
+    parent_of_rel_path, parse_clean_host_port, ProgressCallback, StorageBackend, UploadOutcome,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use smb2::{ClientConfig, ErrorKind, SmbClient, Tree};
@@ -10,11 +12,10 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-const SMB_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB chunks for pipelined SMB2/3 writes
+const SMB_CHUNK_SIZE: usize = 512 * 1024;
 
 /// Pure-Rust SMB2/SMB3 storage adapter.
-/// Works natively on macOS, Windows, and Android without OS mount privileges or libsmbclient!
-/// Tested against 飞牛 fnOS, 群晖 Synology DSM, QNAP, TrueNAS, and Windows File Sharing.
+/// Supports 飞牛 fnOS, 群晖 Synology, QNAP, TrueNAS, Windows Share across macOS / Windows / Android.
 pub struct SmbBackend {
     vendor: String,
     host: String,
@@ -35,38 +36,78 @@ impl SmbBackend {
         username: String,
         password: String,
     ) -> Self {
+        let default_port = if port == 0 { 445 } else { port };
+        let (clean_host, resolved_port) = parse_clean_host_port(&host, default_port);
+
+        // If user pasted smb://192.168.1.100/Photos/Camera into host and left share empty, recover share!
+        let mut clean_share = share.trim().trim_matches('/').trim_matches('\\').to_string();
+        let mut clean_sub = normalize_rel_path(&sub_path);
+        if clean_share.is_empty() {
+            let trimmed = host.trim();
+            let rest = trimmed
+                .strip_prefix("smb://")
+                .or_else(|| trimmed.strip_prefix("SMB://"))
+                .or_else(|| trimmed.strip_prefix(r"\\"));
+            if let Some(r) = rest {
+                let normalized = r.replace('\\', "/");
+                let mut parts = normalized.split('/').filter(|p| !p.is_empty());
+                let _host_seg = parts.next();
+                if let Some(sh) = parts.next() {
+                    clean_share = sh.to_string();
+                    let extra: Vec<&str> = parts.collect();
+                    if clean_sub.is_empty() && !extra.is_empty() {
+                        clean_sub = normalize_rel_path(&extra.join("/"));
+                    }
+                }
+            }
+        }
+
         Self {
             vendor,
-            host: host.trim().to_string(),
-            port: if port == 0 { 445 } else { port },
-            share: share.trim().trim_matches('/').trim_matches('\\').to_string(),
-            sub_path: normalize_rel_path(&sub_path),
+            host: clean_host,
+            port: resolved_port,
+            share: clean_share,
+            sub_path: clean_sub,
             username: username.trim().to_string(),
             password,
         }
     }
 
     fn client_config(&self) -> ClientConfig {
+        let (domain, user) = if let Some((d, u)) = self.username.split_once('\\') {
+            (d.to_string(), u.to_string())
+        } else {
+            (String::new(), self.username.clone())
+        };
+
         let mut cfg = ClientConfig::default();
         cfg.addr = format!("{}:{}", self.host, self.port);
-        cfg.username = self.username.clone();
+        cfg.username = user;
         cfg.password = self.password.clone();
-        cfg.timeout = Duration::from_secs(12);
-        cfg.response_timeout = Some(Duration::from_secs(30));
+        cfg.domain = domain;
+        cfg.timeout = Duration::from_secs(10);
+        cfg.response_timeout = Some(Duration::from_secs(20));
         cfg
     }
 
-    async fn connect(&self) -> Result<(SmbClient, Tree)> {
-        if self.host.is_empty() || self.share.is_empty() {
-            bail!("SMB 主机地址和共享文件夹名不能为空");
+    async fn connect_client(&self) -> Result<SmbClient> {
+        if self.host.is_empty() {
+            bail!("请填写 NAS 内网 IP 或主机名（例如 192.168.1.100）");
         }
-        let mut client = SmbClient::connect(self.client_config())
+        SmbClient::connect(self.client_config())
             .await
-            .map_err(|e| anyhow!("SMB 连接 {} 失败: {}", self.host, e))?;
+            .map_err(|e| anyhow!("{}", explain_smb_error(&self.host, self.port, &e)))
+    }
+
+    async fn connect_share(&self) -> Result<(SmbClient, Tree)> {
+        if self.share.is_empty() {
+            bail!("尚未选择共享文件夹，请点击「连接并浏览目录」直接从 NAS 列表中选择");
+        }
+        let mut client = self.connect_client().await?;
         let tree = client
             .connect_share(&self.share)
             .await
-            .map_err(|e| anyhow!("挂载 SMB 共享 \"{}\" 失败: {}", self.share, e))?;
+            .map_err(|e| anyhow!("挂载共享「{}」失败：{}", self.share, explain_smb_error(&self.host, self.port, &e)))?;
         Ok((client, tree))
     }
 
@@ -103,20 +144,96 @@ impl SmbBackend {
         }
         Ok(())
     }
+
+    /// Split a browse path like `"Photos/CameraBackup/2026"` into `("Photos", "CameraBackup/2026")`.
+    fn split_browse_path(browse_path: &str) -> Option<(String, String)> {
+        let clean = browse_path.replace('\\', "/");
+        let trimmed = clean.trim_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed.split_once('/') {
+            Some((sh, rest)) => Some((sh.to_string(), normalize_rel_path(rest))),
+            None => Some((trimmed.to_string(), String::new())),
+        }
+    }
+}
+
+fn explain_smb_error(host: &str, port: u16, err: &smb2::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_lowercase();
+    if lower.contains("logon_failure")
+        || lower.contains("authentication")
+        || lower.contains("guest")
+        || lower.contains("access_denied")
+        || lower.contains("wrong password")
+    {
+        format!("账号或密码认证失败（{raw}）。请检查 NAS 用户名和密码，或确认该账号已在飞牛/群晖中开启 SMB 访问权限。")
+    } else if lower.contains("connection refused") || lower.contains("timed out") || lower.contains("timeout") {
+        format!("无法连接到 {host}:{port}（{raw}）。请确认：① 电脑/手机与 NAS 在同一局域网；② NAS 后台已开启 SMB 服务；③ IP 地址和端口(445)正确。")
+    } else if lower.contains("bad_network_name") {
+        format!("共享文件夹名称不存在（{raw}）。请使用「浏览远程目录」从 NAS 共享列表中直接点选。")
+    } else if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
+        format!("无法解析主机名「{host}」（{raw}）。建议直接填写 NAS 的局域网 IP（例如 192.168.x.x）。")
+    } else {
+        format!("SMB 连接异常 ({host}:{port})：{raw}")
+    }
 }
 
 #[async_trait]
 impl StorageBackend for SmbBackend {
     async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let started = Instant::now();
-        match self.connect().await {
-            Ok((mut client, mut tree)) => {
+        let mut client = match self.connect_client().await {
+            Ok(c) => c,
+            Err(err) => {
+                return Ok(ConnectionTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: err.to_string(),
+                    details: Some(format!("{}:{}", self.host, self.port)),
+                });
+            }
+        };
+
+        // If user hasn't picked a share yet, enumerate shares to guide them cleanly!
+        if self.share.is_empty() {
+            match client.list_shares().await {
+                Ok(shares) => {
+                    let names: Vec<String> = shares.iter().map(|s| s.name.clone()).collect();
+                    return Ok(ConnectionTestResult {
+                        ok: true,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!(
+                            "NAS SMB 连接成功！检测到 {} 个共享文件夹，请直接点选归档目录",
+                            names.len()
+                        ),
+                        details: if names.is_empty() {
+                            Some("未枚举到公开共享名，可直接手动输入共享名".to_string())
+                        } else {
+                            Some(format!("可用共享：{}", names.join("、")))
+                        },
+                    });
+                }
+                Err(_) => {
+                    return Ok(ConnectionTestResult {
+                        ok: true,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "NAS SMB 登录认证成功！请进入下一步选择或输入共享文件夹".to_string(),
+                        details: Some(format!("{}:{}", self.host, self.port)),
+                    });
+                }
+            }
+        }
+
+        match client.connect_share(&self.share).await {
+            Ok(mut tree) => {
                 let info_str = match client.fs_info(&mut tree).await {
                     Ok(fs) => {
                         let free_gb = (fs.free_bytes as f64) / 1_073_741_824.0;
                         let total_gb = (fs.total_bytes as f64) / 1_073_741_824.0;
                         format!(
-                            "SMB ({}) · 共享 //{}//{} · 可用 {:.1} GB / 共 {:.1} GB",
+                            "SMB ({}) · //{}/{} · 可用 {:.1} GB / 共 {:.1} GB",
                             self.vendor, self.host, self.share, free_gb, total_gb
                         )
                     }
@@ -145,23 +262,145 @@ impl StorageBackend for SmbBackend {
                     details: Some(info_str),
                 })
             }
-            Err(err) => Ok(ConnectionTestResult {
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                message: err.to_string(),
-                details: Some(format!("{}:{}/{}", self.host, self.port, self.share)),
-            }),
+            Err(err) => {
+                // Helpful hint: show actual available shares on this NAS!
+                let available_hint = match client.list_shares().await {
+                    Ok(shares) if !shares.is_empty() => {
+                        let names: Vec<String> = shares.into_iter().map(|s| s.name).collect();
+                        format!("可用共享文件夹：{}", names.join("、"))
+                    }
+                    _ => format!("{}:{}/{}", self.host, self.port, self.share),
+                };
+                Ok(ConnectionTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: format!(
+                        "已连上 NAS，但共享文件夹「{}」不可访问（{}）",
+                        self.share, err
+                    ),
+                    details: Some(available_hint),
+                })
+            }
         }
     }
 
+    async fn browse_directories(&self, browse_path: &str) -> Result<RemoteBrowseResult> {
+        let started = Instant::now();
+        let mut client = self.connect_client().await?;
+
+        // Root level: list SMB shares on the NAS!
+        let Some((share_name, sub_dir)) = Self::split_browse_path(browse_path) else {
+            match client.list_shares().await {
+                Ok(shares) => {
+                    let mut entries: Vec<RemoteDirEntry> = shares
+                        .into_iter()
+                        .map(|s| RemoteDirEntry {
+                            path: s.name.clone(),
+                            name: s.name,
+                            is_share: true,
+                            comment: if s.comment.trim().is_empty() {
+                                None
+                            } else {
+                                Some(s.comment)
+                            },
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+                    return Ok(RemoteBrowseResult {
+                        current_path: String::new(),
+                        parent_path: None,
+                        entries,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        hint: Some(format!("NAS 根目录 ({}) · 请点击选择一个共享文件夹", self.host)),
+                    });
+                }
+                Err(_) => {
+                    // Login succeeded, but server blocked IPC$/srvsvc share enumeration.
+                    // Still advance to browser so the user can enter a share name and browse inside it!
+                    return Ok(RemoteBrowseResult {
+                        current_path: String::new(),
+                        parent_path: None,
+                        entries: Vec::new(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        hint: Some(format!(
+                            "已登录 NAS ({})，但该设备未开放共享列表查询，请输入共享名称后进入浏览子目录",
+                            self.host
+                        )),
+                    });
+                }
+            }
+        };
+
+        // Inside a share: connect to it and list subdirectories!
+        let mut tree = client
+            .connect_share(&share_name)
+            .await
+            .map_err(|e| anyhow!("打开共享「{}」失败：{}", share_name, e))?;
+
+        let raw_entries = client
+            .list_directory(&mut tree, &sub_dir)
+            .await
+            .map_err(|e| anyhow!("读取目录「/{share_name}/{sub_dir}」失败：{}", e))?;
+
+        let current_path = if sub_dir.is_empty() {
+            share_name.clone()
+        } else {
+            format!("{share_name}/{sub_dir}")
+        };
+
+        let mut entries: Vec<RemoteDirEntry> = raw_entries
+            .into_iter()
+            .filter(|e| {
+                e.is_directory
+                    && e.name != "."
+                    && e.name != ".."
+                    && !e.name.starts_with('.')
+                    && !e.name.starts_with('#')
+                    && e.name != "@eaDir"
+                    && e.name != "#recycle"
+            })
+            .map(|e| RemoteDirEntry {
+                path: format!("{current_path}/{}", e.name),
+                name: e.name,
+                is_share: false,
+                comment: None,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        Ok(RemoteBrowseResult {
+            parent_path: parent_of_rel_path(&current_path),
+            current_path: current_path.clone(),
+            entries,
+            latency_ms: started.elapsed().as_millis() as u64,
+            hint: Some(format!("//{}/{current_path}", self.host)),
+        })
+    }
+
+    async fn create_browse_dir(&self, browse_path: &str) -> Result<()> {
+        let Some((share_name, sub_dir)) = Self::split_browse_path(browse_path) else {
+            bail!("请先进入一个 NAS 共享文件夹，再在其内部新建子文件夹");
+        };
+        if sub_dir.is_empty() {
+            bail!("无法直接通过 SMB 协议创建顶层共享文件夹，请先点进某个共享后再新建目录");
+        }
+        let mut client = self.connect_client().await?;
+        let tree = client
+            .connect_share(&share_name)
+            .await
+            .map_err(|e| anyhow!("连接共享「{}」失败：{}", share_name, e))?;
+        Self::ensure_dir_on(&mut client, &tree, &sub_dir).await
+    }
+
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()> {
-        let (mut client, tree) = self.connect().await?;
+        let (mut client, tree) = self.connect_share().await?;
         let target_dir = self.remote_path(rel_dir);
         Self::ensure_dir_on(&mut client, &tree, &target_dir).await
     }
 
     async fn file_exists(&self, rel_path: &str, expected_size: u64) -> Result<bool> {
-        let (mut client, mut tree) = self.connect().await?;
+        let (mut client, mut tree) = self.connect_share().await?;
         let full = self.remote_path(rel_path);
         match client.stat(&mut tree, &full).await {
             Ok(info) => {
@@ -187,7 +426,7 @@ impl StorageBackend for SmbBackend {
         progress_cb: ProgressCallback,
         cancel_token: CancellationToken,
     ) -> Result<UploadOutcome> {
-        let (mut client, tree) = self.connect().await?;
+        let (mut client, tree) = self.connect_share().await?;
         let full_remote = self.remote_path(rel_dest_path);
         if let Some((parent, _)) = full_remote.rsplit_once('/') {
             Self::ensure_dir_on(&mut client, &tree, parent).await?;
