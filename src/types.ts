@@ -146,6 +146,7 @@ export interface AppConfig {
   autoSyncOnInsert: boolean;
   autoSyncDelaySecs: number;
   detectAllRemovable: boolean;
+  lastUsedTargetIds: string[];
   customSources: CustomSourceEntry[];
   targets: StorageTarget[];
   organizer: OrganizerRule;
@@ -205,6 +206,7 @@ export interface SyncHistoryRecord {
   failedFiles: number;
   transferredBytes: number;
   avgSpeedBytesPerSec: number;
+  transferDurationSecs?: number;
   primaryTargetId: string | null;
   lastDestSubpath: string | null;
   errors: string[];
@@ -240,11 +242,10 @@ export interface PlatformInfo {
   dataDir: string;
 }
 
-export interface AutoSyncCountdownPayload {
-  cardId: string;
-  cardName: string;
-  cameraBrand: string;
-  secondsLeft: number;
+export interface CardInsertedPayload {
+  card: CardVolume;
+  autoStart: boolean;
+  delaySecs: number;
 }
 
 export interface RemoteDirEntry {

@@ -5,14 +5,16 @@ use crate::models::{
 use crate::organizer::suffixed_rel_path;
 use crate::scanner::scan_card_files;
 use crate::state::AppState;
-use crate::storage::build_backend;
+use crate::storage::{build_backend, StorageBackend};
 use anyhow::{bail, Result};
 use chrono::Local;
+use futures_util::stream::{self, StreamExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 /// Event channel names emitted to the frontend.
@@ -20,9 +22,10 @@ pub const EVT_SYNC_PROGRESS: &str = "cardvault:sync-progress";
 pub const EVT_FILE_EVENT: &str = "cardvault:file-event";
 pub const EVT_SYNC_FINISHED: &str = "cardvault:sync-finished";
 pub const EVT_CARDS_CHANGED: &str = "cardvault:cards-changed";
-pub const EVT_AUTO_SYNC_COUNTDOWN: &str = "cardvault:auto-sync-countdown";
+pub const EVT_CARD_INSERTED: &str = "cardvault:card-inserted";
 
 /// Start a multi-target incremental backup & organization run for the specified card.
+/// Uses persistent backend sessions, directory caches, and concurrent file uploads.
 pub async fn run_sync_job(
     app: AppHandle,
     state: Arc<AppState>,
@@ -34,9 +37,20 @@ pub async fn run_sync_job(
     }
 
     let (targets, rule) = {
-        let cfg = state.config.read().await;
+        let mut cfg = state.config.write().await;
         let selected: Vec<StorageTarget> = if target_ids.is_empty() {
-            cfg.targets.iter().filter(|t| t.enabled).cloned().collect()
+            // Fall back to last_used_target_ids if available, else enabled targets.
+            let fallback: Vec<StorageTarget> = cfg
+                .targets
+                .iter()
+                .filter(|t| cfg.last_used_target_ids.contains(&t.id))
+                .cloned()
+                .collect();
+            if !fallback.is_empty() {
+                fallback
+            } else {
+                cfg.targets.iter().filter(|t| t.enabled).cloned().collect()
+            }
         } else {
             cfg.targets
                 .iter()
@@ -44,12 +58,19 @@ pub async fn run_sync_job(
                 .cloned()
                 .collect()
         };
+
+        if !selected.is_empty() {
+            cfg.last_used_target_ids = selected.iter().map(|t| t.id.clone()).collect();
+        }
         (selected, cfg.organizer.clone())
     };
 
     if targets.is_empty() {
-        bail!("尚未配置或启用任何存储目标（请在「存储目标」中添加 NAS SMB / FTP / WebDAV / 网盘挂载或本地目录）");
+        bail!("尚未选择或配置任何存储目标（请在「存储目标」中添加 NAS SMB / FTP / WebDAV / 网盘挂载或本地目录）");
     }
+
+    // Persist last_used_target_ids immediately so next card insert remembers the choice.
+    let _ = state.save_config().await;
 
     let cancel_token = CancellationToken::new();
     {
@@ -59,9 +80,8 @@ pub async fn run_sync_job(
 
     let task_id = uuid::Uuid::new_v4().to_string();
     let started_at = Local::now().to_rfc3339();
-    let run_start = Instant::now();
 
-    let mut progress = SyncProgress {
+    let initial_progress = SyncProgress {
         task_id: task_id.clone(),
         card_id: card.id.clone(),
         card_name: card.name.clone(),
@@ -85,23 +105,29 @@ pub async fn run_sync_job(
         last_created_folder: None,
         message: format!("正在扫描 {} 中的照片与视频并读取 EXIF 信息...", card.name),
     };
-    emit_progress(&app, &state, &progress).await;
+    emit_progress(&app, &state, &initial_progress).await;
 
     let selected_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
     let files = match scan_card_files(&card, &rule, &state, &selected_ids).await {
         Ok(f) => f,
         Err(err) => {
-            progress.stage = SyncStage::Failed;
-            progress.message = format!("扫描存储卡失败：{}", err);
-            emit_progress(&app, &state, &progress).await;
+            let mut failed = initial_progress;
+            failed.stage = SyncStage::Failed;
+            failed.message = format!("扫描存储卡失败：{}", err);
+            emit_progress(&app, &state, &failed).await;
             clear_cancel(&state).await;
             return Err(err);
         }
     };
 
+    let total_files_all = files.len() * targets.len();
+    let initial_total_bytes =
+        files.iter().map(|f| f.size_bytes).sum::<u64>() * (targets.len() as u64);
+
+    let mut progress = initial_progress;
     progress.stage = SyncStage::Organizing;
-    progress.total_files = files.len() * targets.len();
-    progress.total_bytes = files.iter().map(|f| f.size_bytes).sum::<u64>() * (targets.len() as u64);
+    progress.total_files = total_files_all;
+    progress.total_bytes = initial_total_bytes;
     progress.message = format!(
         "发现 {} 个媒体文件，正在按规则「{}」规划整理路径...",
         files.len(),
@@ -109,118 +135,123 @@ pub async fn run_sync_job(
     );
     emit_progress(&app, &state, &progress).await;
 
-    let mut transferred_files_count = 0usize;
-    let mut skipped_files_count = 0usize;
-    let mut failed_files_count = 0usize;
-    let mut transferred_bytes_total = 0u64;
-    let mut errors: Vec<String> = Vec::new();
-    let mut last_dest_subpath: Option<String> = None;
+    // Start the transfer timer RIGHT HERE — excluding SD card scan/EXIF time so MB/s is accurate!
+    let transfer_start = Instant::now();
 
-    let shared_transferred = Arc::new(AtomicU64::new(0));
+    let shared_transferred_bytes = Arc::new(AtomicU64::new(0));
+    let shared_total_bytes = Arc::new(AtomicU64::new(initial_total_bytes));
+    let shared_transferred_files = Arc::new(AtomicUsize::new(0));
+    let shared_skipped_files = Arc::new(AtomicUsize::new(0));
+    let shared_failed_files = Arc::new(AtomicUsize::new(0));
 
-    'target_loop: for (t_idx, target) in targets.iter().enumerate() {
+    let shared_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let shared_last_folder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shared_current_file: Arc<Mutex<(Option<String>, Option<String>)>> =
+        Arc::new(Mutex::new((None, None)));
+    let last_emit = Arc::new(std::sync::Mutex::new(
+        Instant::now() - Duration::from_secs(1),
+    ));
+
+    for (t_idx, target) in targets.iter().enumerate() {
         if cancel_token.is_cancelled() {
-            break 'target_loop;
+            break;
         }
 
+        let target_idx_1 = t_idx + 1;
+        let target_id = target.id.clone();
+        let target_name = target.name.clone();
+
         progress.stage = SyncStage::Transferring;
-        progress.target_index = t_idx + 1;
-        progress.current_target_id = Some(target.id.clone());
-        progress.current_target_name = Some(target.name.clone());
-        progress.message = format!("正在连接存储目标「{}」...", target.name);
+        progress.target_index = target_idx_1;
+        progress.current_target_id = Some(target_id.clone());
+        progress.current_target_name = Some(target_name.clone());
+        progress.message = format!("正在高速连接「{}」并准备并发转存...", target_name);
         emit_progress(&app, &state, &progress).await;
 
-        let backend = match build_backend(target) {
-            Ok(b) => b,
+        let backend: Arc<dyn StorageBackend> = match build_backend(target) {
+            Ok(b) => Arc::from(b),
             Err(err) => {
-                let msg = format!("初始化目标「{}」失败：{}", target.name, err);
-                errors.push(msg.clone());
-                failed_files_count += files.len();
-                progress.failed_files = failed_files_count;
+                let msg = format!("初始化目标「{}」失败：{}", target_name, err);
+                shared_errors.lock().await.push(msg.clone());
+                shared_failed_files.fetch_add(files.len(), Ordering::Relaxed);
+                progress.failed_files = shared_failed_files.load(Ordering::Relaxed);
                 progress.message = msg;
                 emit_progress(&app, &state, &progress).await;
                 continue;
             }
         };
 
-        let mut target_synced_files_delta = 0u64;
-        let mut target_synced_bytes_delta = 0u64;
-        let mut target_last_folder: Option<String> = None;
+        let concurrency = backend.recommended_concurrency().max(1);
+        let target_synced_files_delta = Arc::new(AtomicU64::new(0));
+        let target_synced_bytes_delta = Arc::new(AtomicU64::new(0));
+        let target_last_folder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-        for file in &files {
-            if cancel_token.is_cancelled() {
-                break 'target_loop;
-            }
+        let files_for_target = files.clone();
+        let rule_arc = Arc::new(rule.clone());
 
-            let mut dest_rel = file.dest_rel_path.clone();
-            progress.current_file_name = Some(file.file_name.clone());
-            progress.current_dest_path = Some(dest_rel.clone());
-            progress.current_file_bytes = 0;
-            progress.current_file_total_bytes = file.size_bytes;
+        let base_meta = (
+            task_id.clone(),
+            card.id.clone(),
+            card.name.clone(),
+            target_id.clone(),
+            target_name.clone(),
+            target_idx_1,
+            targets.len(),
+            total_files_all,
+        );
 
-            // 1. Check incremental ledger first (fast local deduplication).
-            let already_in_ledger = state.is_backed_up(&target.id, &file.fingerprint).await;
-            if already_in_ledger && rule.conflict_policy == ConflictPolicy::SkipDuplicate {
-                skipped_files_count += 1;
-                progress.skipped_files = skipped_files_count;
-                progress.completed_files =
-                    transferred_files_count + skipped_files_count + failed_files_count;
-                // Adjust remaining total_bytes so progress % and ETA reflect actual remaining work cleanly.
-                progress.total_bytes = progress.total_bytes.saturating_sub(file.size_bytes);
-                progress.message = format!("跳过已备份文件：{}", file.file_name);
-                emit_file_event(
-                    &app,
-                    FileTransferEvent {
-                        task_id: task_id.clone(),
-                        target_id: target.id.clone(),
-                        target_name: target.name.clone(),
-                        file_name: file.file_name.clone(),
-                        dest_rel_path: dest_rel.clone(),
-                        kind: file.kind,
-                        size_bytes: file.size_bytes,
-                        status: "skipped".to_string(),
-                        error: None,
-                        timestamp: Local::now().to_rfc3339(),
-                    },
-                );
-                emit_progress(&app, &state, &progress).await;
-                continue;
-            }
+        stream::iter(files_for_target)
+            .for_each_concurrent(concurrency, |file| {
+                let app = app.clone();
+                let state = state.clone();
+                let backend = backend.clone();
+                let rule = rule_arc.clone();
+                let cancel_token = cancel_token.clone();
 
-            // 2. Check remote destination existence according to conflict policy.
-            match rule.conflict_policy {
-                ConflictPolicy::SkipDuplicate => {
-                    if backend
-                        .file_exists(&dest_rel, file.size_bytes)
-                        .await
-                        .unwrap_or(false)
-                    {
-                        // Also record into ledger so future scans skip without network round-trip.
-                        state
-                            .record_synced_file(
-                                &target.id,
-                                LedgerEntry {
-                                    fingerprint: file.fingerprint.clone(),
-                                    size_bytes: file.size_bytes,
-                                    dest_rel_path: dest_rel.clone(),
-                                    synced_at: Local::now().to_rfc3339(),
-                                },
-                            )
-                            .await;
-                        skipped_files_count += 1;
-                        progress.skipped_files = skipped_files_count;
-                        progress.completed_files =
-                            transferred_files_count + skipped_files_count + failed_files_count;
-                        progress.total_bytes = progress.total_bytes.saturating_sub(file.size_bytes);
-                        if let Some((folder, _)) = dest_rel.rsplit_once('/') {
-                            target_last_folder = Some(folder.to_string());
-                        }
+                let shared_transferred_bytes = shared_transferred_bytes.clone();
+                let shared_total_bytes = shared_total_bytes.clone();
+                let shared_transferred_files = shared_transferred_files.clone();
+                let shared_skipped_files = shared_skipped_files.clone();
+                let shared_failed_files = shared_failed_files.clone();
+                let shared_errors = shared_errors.clone();
+                let shared_last_folder = shared_last_folder.clone();
+                let shared_current_file = shared_current_file.clone();
+                let last_emit = last_emit.clone();
+
+                let target_synced_files_delta = target_synced_files_delta.clone();
+                let target_synced_bytes_delta = target_synced_bytes_delta.clone();
+                let target_last_folder = target_last_folder.clone();
+                let base_meta = base_meta.clone();
+
+                async move {
+                    if cancel_token.is_cancelled() {
+                        return;
+                    }
+
+                    let (
+                        ref t_task_id,
+                        ref t_card_id,
+                        ref t_card_name,
+                        ref t_target_id,
+                        ref t_target_name,
+                        t_index,
+                        t_count,
+                        t_total_files,
+                    ) = base_meta;
+
+                    let mut dest_rel = file.dest_rel_path.clone();
+
+                    // 1. Local incremental ledger deduplication (instant, zero network round-trip!)
+                    let already_in_ledger = state.is_backed_up(t_target_id, &file.fingerprint).await;
+                    if already_in_ledger && rule.conflict_policy == ConflictPolicy::SkipDuplicate {
+                        shared_skipped_files.fetch_add(1, Ordering::Relaxed);
+                        shared_total_bytes.fetch_sub(file.size_bytes, Ordering::Relaxed);
                         emit_file_event(
                             &app,
                             FileTransferEvent {
-                                task_id: task_id.clone(),
-                                target_id: target.id.clone(),
-                                target_name: target.name.clone(),
+                                task_id: t_task_id.clone(),
+                                target_id: t_target_id.clone(),
+                                target_name: t_target_name.clone(),
                                 file_name: file.file_name.clone(),
                                 dest_rel_path: dest_rel.clone(),
                                 kind: file.kind,
@@ -230,168 +261,301 @@ pub async fn run_sync_job(
                                 timestamp: Local::now().to_rfc3339(),
                             },
                         );
-                        emit_progress(&app, &state, &progress).await;
-                        continue;
-                    }
-                }
-                ConflictPolicy::Rename => {
-                    let mut suffix = 1usize;
-                    while backend.file_exists(&dest_rel, 0).await.unwrap_or(false) && suffix < 1000
-                    {
-                        dest_rel = suffixed_rel_path(&file.dest_rel_path, suffix);
-                        suffix += 1;
-                    }
-                    progress.current_dest_path = Some(dest_rel.clone());
-                }
-                ConflictPolicy::Overwrite => {}
-            }
-
-            // 3. Stream upload with live throttled progress emitter.
-            let file_progress_bytes = Arc::new(AtomicU64::new(0));
-            let fp_cb = file_progress_bytes.clone();
-            let shared_cb = shared_transferred.clone();
-
-            let last_emit = Arc::new(std::sync::Mutex::new(Instant::now() - Duration::from_secs(1)));
-            let app_cb = app.clone();
-            let base_snapshot = progress.clone();
-            let total_bytes_snapshot = progress.total_bytes;
-
-            let cb = Arc::new(move |delta: u64| {
-                let cur_file = fp_cb.fetch_add(delta, Ordering::Relaxed) + delta;
-                let cur_total = shared_cb.fetch_add(delta, Ordering::Relaxed) + delta;
-                if let Ok(mut last) = last_emit.try_lock() {
-                    if last.elapsed() >= Duration::from_millis(120) {
-                        *last = Instant::now();
-                        let elapsed = run_start.elapsed().as_secs_f64().max(0.1);
-                        let speed = cur_total as f64 / elapsed;
-                        let remaining = total_bytes_snapshot.saturating_sub(cur_total);
-                        let eta = if speed > 100.0 {
-                            Some((remaining as f64 / speed) as u64)
-                        } else {
-                            None
-                        };
-                        let mut snap = base_snapshot.clone();
-                        snap.transferred_bytes = cur_total;
-                        snap.current_file_bytes = cur_file;
-                        snap.speed_bytes_per_sec = speed;
-                        snap.eta_secs = eta;
-                        snap.message = format!(
-                            "正在转存 {} → {}",
-                            snap.current_file_name.as_deref().unwrap_or(""),
-                            snap.current_dest_path.as_deref().unwrap_or("")
-                        );
-                        let _ = app_cb.emit(EVT_SYNC_PROGRESS, &snap);
-                    }
-                }
-            });
-
-            match backend
-                .upload_file(
-                    Path::new(&file.source_path),
-                    &dest_rel,
-                    file.mtime_secs,
-                    rule.verify_checksum,
-                    cb,
-                    cancel_token.clone(),
-                )
-                .await
-            {
-                Ok(outcome) => {
-                    transferred_files_count += 1;
-                    transferred_bytes_total += outcome.bytes_written;
-                    target_synced_files_delta += 1;
-                    target_synced_bytes_delta += outcome.bytes_written;
-
-                    if let Some((folder, _)) = dest_rel.rsplit_once('/') {
-                        target_last_folder = Some(folder.to_string());
-                        last_dest_subpath = Some(folder.to_string());
-                        progress.last_created_folder = Some(folder.to_string());
-                    }
-
-                    state
-                        .record_synced_file(
-                            &target.id,
-                            LedgerEntry {
-                                fingerprint: file.fingerprint.clone(),
-                                size_bytes: file.size_bytes,
-                                dest_rel_path: dest_rel.clone(),
-                                synced_at: Local::now().to_rfc3339(),
-                            },
+                        emit_live_snapshot(
+                            &app,
+                            &state,
+                            &base_meta,
+                            transfer_start,
+                            &shared_transferred_bytes,
+                            &shared_total_bytes,
+                            &shared_transferred_files,
+                            &shared_skipped_files,
+                            &shared_failed_files,
+                            &shared_last_folder,
+                            Some(file.file_name.clone()),
+                            Some(dest_rel),
+                            format!("跳过已备份：{}", file.file_name),
+                            &last_emit,
+                            false,
                         )
                         .await;
-
-                    let elapsed = run_start.elapsed().as_secs_f64().max(0.1);
-                    let cur_total = shared_transferred.load(Ordering::Relaxed);
-                    progress.transferred_bytes = cur_total;
-                    progress.current_file_bytes = outcome.bytes_written;
-                    progress.completed_files =
-                        transferred_files_count + skipped_files_count + failed_files_count;
-                    progress.speed_bytes_per_sec = cur_total as f64 / elapsed;
-                    let remaining = progress.total_bytes.saturating_sub(cur_total);
-                    progress.eta_secs = if progress.speed_bytes_per_sec > 100.0 {
-                        Some((remaining as f64 / progress.speed_bytes_per_sec) as u64)
-                    } else {
-                        None
-                    };
-                    progress.message = format!("已完成 {} → {}", file.file_name, dest_rel);
-
-                    emit_file_event(
-                        &app,
-                        FileTransferEvent {
-                            task_id: task_id.clone(),
-                            target_id: target.id.clone(),
-                            target_name: target.name.clone(),
-                            file_name: file.file_name.clone(),
-                            dest_rel_path: dest_rel.clone(),
-                            kind: file.kind,
-                            size_bytes: outcome.bytes_written,
-                            status: "transferred".to_string(),
-                            error: None,
-                            timestamp: Local::now().to_rfc3339(),
-                        },
-                    );
-                    emit_progress(&app, &state, &progress).await;
-                }
-                Err(err) => {
-                    if cancel_token.is_cancelled() {
-                        break 'target_loop;
+                        return;
                     }
-                    let err_msg = format!("[{}] {}: {}", target.name, file.file_name, err);
-                    errors.push(err_msg.clone());
-                    failed_files_count += 1;
-                    progress.failed_files = failed_files_count;
-                    progress.completed_files =
-                        transferred_files_count + skipped_files_count + failed_files_count;
-                    progress.message = err_msg;
 
-                    emit_file_event(
-                        &app,
-                        FileTransferEvent {
-                            task_id: task_id.clone(),
-                            target_id: target.id.clone(),
-                            target_name: target.name.clone(),
-                            file_name: file.file_name.clone(),
-                            dest_rel_path: dest_rel.clone(),
-                            kind: file.kind,
-                            size_bytes: file.size_bytes,
-                            status: "failed".to_string(),
-                            error: Some(err.to_string()),
-                            timestamp: Local::now().to_rfc3339(),
-                        },
-                    );
-                    emit_progress(&app, &state, &progress).await;
+                    // 2. Remote conflict policy check (reuses persistent connection!)
+                    match rule.conflict_policy {
+                        ConflictPolicy::SkipDuplicate => {
+                            if backend
+                                .file_exists(&dest_rel, file.size_bytes)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                state
+                                    .record_synced_file(
+                                        t_target_id,
+                                        LedgerEntry {
+                                            fingerprint: file.fingerprint.clone(),
+                                            size_bytes: file.size_bytes,
+                                            dest_rel_path: dest_rel.clone(),
+                                            synced_at: Local::now().to_rfc3339(),
+                                        },
+                                    )
+                                    .await;
+                                shared_skipped_files.fetch_add(1, Ordering::Relaxed);
+                                shared_total_bytes.fetch_sub(file.size_bytes, Ordering::Relaxed);
+                                if let Some((folder, _)) = dest_rel.rsplit_once('/') {
+                                    *target_last_folder.lock().await = Some(folder.to_string());
+                                    *shared_last_folder.lock().await = Some(folder.to_string());
+                                }
+                                emit_file_event(
+                                    &app,
+                                    FileTransferEvent {
+                                        task_id: t_task_id.clone(),
+                                        target_id: t_target_id.clone(),
+                                        target_name: t_target_name.clone(),
+                                        file_name: file.file_name.clone(),
+                                        dest_rel_path: dest_rel.clone(),
+                                        kind: file.kind,
+                                        size_bytes: file.size_bytes,
+                                        status: "skipped".to_string(),
+                                        error: None,
+                                        timestamp: Local::now().to_rfc3339(),
+                                    },
+                                );
+                                emit_live_snapshot(
+                                    &app,
+                                    &state,
+                                    &base_meta,
+                                    transfer_start,
+                                    &shared_transferred_bytes,
+                                    &shared_total_bytes,
+                                    &shared_transferred_files,
+                                    &shared_skipped_files,
+                                    &shared_failed_files,
+                                    &shared_last_folder,
+                                    Some(file.file_name.clone()),
+                                    Some(dest_rel),
+                                    format!("远端已存在，跳过：{}", file.file_name),
+                                    &last_emit,
+                                    false,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        ConflictPolicy::Rename => {
+                            let mut suffix = 1usize;
+                            while backend.file_exists(&dest_rel, 0).await.unwrap_or(false)
+                                && suffix < 1000
+                            {
+                                dest_rel = suffixed_rel_path(&file.dest_rel_path, suffix);
+                                suffix += 1;
+                            }
+                        }
+                        ConflictPolicy::Overwrite => {}
+                    }
+
+                    {
+                        let mut cur = shared_current_file.lock().await;
+                        *cur = (Some(file.file_name.clone()), Some(dest_rel.clone()));
+                    }
+
+                    // 3. Pipelined concurrent upload with throttled byte progress callback
+                    let app_cb = app.clone();
+                    let cb_transferred = shared_transferred_bytes.clone();
+                    let cb_total = shared_total_bytes.clone();
+                    let cb_tf = shared_transferred_files.clone();
+                    let cb_sk = shared_skipped_files.clone();
+                    let cb_fl = shared_failed_files.clone();
+                    let cb_last_emit = last_emit.clone();
+                    let cb_file_name = file.file_name.clone();
+                    let cb_dest = dest_rel.clone();
+                    let cb_task_id = t_task_id.clone();
+                    let cb_card_id = t_card_id.clone();
+                    let cb_card_name = t_card_name.clone();
+                    let cb_target_id = t_target_id.clone();
+                    let cb_target_name = t_target_name.clone();
+                    let cb_file_size = file.size_bytes;
+                    let file_progress_bytes = Arc::new(AtomicU64::new(0));
+                    let fp_cb = file_progress_bytes.clone();
+
+                    let cb = Arc::new(move |delta: u64| {
+                        let cur_file = fp_cb.fetch_add(delta, Ordering::Relaxed) + delta;
+                        let cur_total = cb_transferred.fetch_add(delta, Ordering::Relaxed) + delta;
+                        if let Ok(mut last) = cb_last_emit.try_lock() {
+                            if last.elapsed() >= Duration::from_millis(120) {
+                                *last = Instant::now();
+                                let elapsed = transfer_start.elapsed().as_secs_f64().max(0.05);
+                                let speed = cur_total as f64 / elapsed;
+                                let tot = cb_total.load(Ordering::Relaxed);
+                                let remaining = tot.saturating_sub(cur_total);
+                                let eta = if speed > 100.0 {
+                                    Some((remaining as f64 / speed) as u64)
+                                } else {
+                                    None
+                                };
+                                let tf = cb_tf.load(Ordering::Relaxed);
+                                let sk = cb_sk.load(Ordering::Relaxed);
+                                let fl = cb_fl.load(Ordering::Relaxed);
+                                let snap = SyncProgress {
+                                    task_id: cb_task_id.clone(),
+                                    card_id: cb_card_id.clone(),
+                                    card_name: cb_card_name.clone(),
+                                    stage: SyncStage::Transferring,
+                                    current_target_id: Some(cb_target_id.clone()),
+                                    current_target_name: Some(cb_target_name.clone()),
+                                    target_index: t_index,
+                                    target_count: t_count,
+                                    total_files: t_total_files,
+                                    completed_files: tf + sk + fl,
+                                    skipped_files: sk,
+                                    failed_files: fl,
+                                    total_bytes: tot,
+                                    transferred_bytes: cur_total,
+                                    current_file_name: Some(cb_file_name.clone()),
+                                    current_dest_path: Some(cb_dest.clone()),
+                                    current_file_bytes: cur_file,
+                                    current_file_total_bytes: cb_file_size,
+                                    speed_bytes_per_sec: speed,
+                                    eta_secs: eta,
+                                    last_created_folder: cb_dest
+                                        .rsplit_once('/')
+                                        .map(|(d, _)| d.to_string()),
+                                    message: format!("正在并发高速转存 {} → {}", cb_file_name, cb_dest),
+                                };
+                                let _ = app_cb.emit(EVT_SYNC_PROGRESS, &snap);
+                            }
+                        }
+                    });
+
+                    match backend
+                        .upload_file(
+                            Path::new(&file.source_path),
+                            &dest_rel,
+                            file.mtime_secs,
+                            rule.verify_checksum,
+                            cb,
+                            cancel_token.clone(),
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            shared_transferred_files.fetch_add(1, Ordering::Relaxed);
+                            target_synced_files_delta.fetch_add(1, Ordering::Relaxed);
+                            target_synced_bytes_delta
+                                .fetch_add(outcome.bytes_written, Ordering::Relaxed);
+
+                            if let Some((folder, _)) = dest_rel.rsplit_once('/') {
+                                *target_last_folder.lock().await = Some(folder.to_string());
+                                *shared_last_folder.lock().await = Some(folder.to_string());
+                            }
+
+                            state
+                                .record_synced_file(
+                                    t_target_id,
+                                    LedgerEntry {
+                                        fingerprint: file.fingerprint.clone(),
+                                        size_bytes: file.size_bytes,
+                                        dest_rel_path: dest_rel.clone(),
+                                        synced_at: Local::now().to_rfc3339(),
+                                    },
+                                )
+                                .await;
+
+                            emit_file_event(
+                                &app,
+                                FileTransferEvent {
+                                    task_id: t_task_id.clone(),
+                                    target_id: t_target_id.clone(),
+                                    target_name: t_target_name.clone(),
+                                    file_name: file.file_name.clone(),
+                                    dest_rel_path: dest_rel.clone(),
+                                    kind: file.kind,
+                                    size_bytes: outcome.bytes_written,
+                                    status: "transferred".to_string(),
+                                    error: None,
+                                    timestamp: Local::now().to_rfc3339(),
+                                },
+                            );
+
+                            emit_live_snapshot(
+                                &app,
+                                &state,
+                                &base_meta,
+                                transfer_start,
+                                &shared_transferred_bytes,
+                                &shared_total_bytes,
+                                &shared_transferred_files,
+                                &shared_skipped_files,
+                                &shared_failed_files,
+                                &shared_last_folder,
+                                Some(file.file_name.clone()),
+                                Some(dest_rel.clone()),
+                                format!("已完成 {} → {}", file.file_name, dest_rel),
+                                &last_emit,
+                                true,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            if cancel_token.is_cancelled() {
+                                return;
+                            }
+                            let err_msg = format!("[{}] {}: {}", t_target_name, file.file_name, err);
+                            shared_errors.lock().await.push(err_msg.clone());
+                            shared_failed_files.fetch_add(1, Ordering::Relaxed);
+
+                            emit_file_event(
+                                &app,
+                                FileTransferEvent {
+                                    task_id: t_task_id.clone(),
+                                    target_id: t_target_id.clone(),
+                                    target_name: t_target_name.clone(),
+                                    file_name: file.file_name.clone(),
+                                    dest_rel_path: dest_rel.clone(),
+                                    kind: file.kind,
+                                    size_bytes: file.size_bytes,
+                                    status: "failed".to_string(),
+                                    error: Some(err.to_string()),
+                                    timestamp: Local::now().to_rfc3339(),
+                                },
+                            );
+
+                            emit_live_snapshot(
+                                &app,
+                                &state,
+                                &base_meta,
+                                transfer_start,
+                                &shared_transferred_bytes,
+                                &shared_total_bytes,
+                                &shared_transferred_files,
+                                &shared_skipped_files,
+                                &shared_failed_files,
+                                &shared_last_folder,
+                                Some(file.file_name.clone()),
+                                Some(dest_rel),
+                                err_msg,
+                                &last_emit,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
                 }
-            }
-        }
+            })
+            .await;
 
-        // Update target statistics & last created folder in persisted config.
-        if target_synced_files_delta > 0 || target_last_folder.is_some() {
+        let delta_files = target_synced_files_delta.load(Ordering::Relaxed);
+        let delta_bytes = target_synced_bytes_delta.load(Ordering::Relaxed);
+        let t_folder = target_last_folder.lock().await.clone();
+
+        if delta_files > 0 || t_folder.is_some() {
             let mut cfg = state.config.write().await;
-            if let Some(t) = cfg.targets.iter_mut().find(|x| x.id == target.id) {
-                t.total_synced_files += target_synced_files_delta;
-                t.total_synced_bytes += target_synced_bytes_delta;
+            if let Some(t) = cfg.targets.iter_mut().find(|x| x.id == target_id) {
+                t.total_synced_files += delta_files;
+                t.total_synced_bytes += delta_bytes;
                 t.last_sync_at = Some(Local::now().to_rfc3339());
-                if let Some(folder) = target_last_folder {
+                if let Some(folder) = t_folder {
                     t.last_dest_subpath = Some(folder);
                 }
             }
@@ -401,6 +565,13 @@ pub async fn run_sync_job(
     let _ = state.save_ledger().await;
     let _ = state.save_config().await;
 
+    let transferred_files_count = shared_transferred_files.load(Ordering::Relaxed);
+    let skipped_files_count = shared_skipped_files.load(Ordering::Relaxed);
+    let failed_files_count = shared_failed_files.load(Ordering::Relaxed);
+    let transferred_bytes_total = shared_transferred_bytes.load(Ordering::Relaxed);
+    let errors = shared_errors.lock().await.clone();
+    let last_dest_subpath = shared_last_folder.lock().await.clone();
+
     let final_stage = if cancel_token.is_cancelled() {
         SyncStage::Cancelled
     } else if failed_files_count > 0 && transferred_files_count == 0 && skipped_files_count == 0 {
@@ -409,12 +580,18 @@ pub async fn run_sync_job(
         SyncStage::Completed
     };
 
-    let elapsed = run_start.elapsed().as_secs_f64().max(0.1);
-    let avg_speed = transferred_bytes_total as f64 / elapsed;
+    let transfer_duration_secs = transfer_start.elapsed().as_secs_f64().max(0.05);
+    let avg_speed = transferred_bytes_total as f64 / transfer_duration_secs;
 
     progress.stage = final_stage;
+    progress.completed_files = transferred_files_count + skipped_files_count + failed_files_count;
+    progress.skipped_files = skipped_files_count;
+    progress.failed_files = failed_files_count;
+    progress.total_bytes = shared_total_bytes.load(Ordering::Relaxed);
+    progress.transferred_bytes = transferred_bytes_total;
     progress.eta_secs = Some(0);
     progress.speed_bytes_per_sec = avg_speed;
+    progress.last_created_folder = last_dest_subpath.clone();
     progress.message = match final_stage {
         SyncStage::Completed => format!(
             "转存与整理完成！新增 {} 个文件，跳过 {} 个已备份文件{}",
@@ -426,10 +603,7 @@ pub async fn run_sync_job(
                 String::new()
             }
         ),
-        SyncStage::Cancelled => format!(
-            "同步已取消（已完成 {} 个文件）",
-            transferred_files_count
-        ),
+        SyncStage::Cancelled => format!("同步已取消（已完成 {} 个文件）", transferred_files_count),
         _ => format!("同步失败（{} 个错误）", errors.len()),
     };
 
@@ -446,12 +620,13 @@ pub async fn run_sync_job(
         started_at,
         finished_at: Local::now().to_rfc3339(),
         status: final_stage,
-        total_files: progress.total_files,
+        total_files: total_files_all,
         transferred_files: transferred_files_count,
         skipped_files: skipped_files_count,
         failed_files: failed_files_count,
         transferred_bytes: transferred_bytes_total,
         avg_speed_bytes_per_sec: avg_speed,
+        transfer_duration_secs,
         primary_target_id: targets.first().map(|t| t.id.clone()),
         last_dest_subpath,
         errors: errors.into_iter().take(20).collect(),
@@ -461,6 +636,78 @@ pub async fn run_sync_job(
     let _ = app.emit(EVT_SYNC_FINISHED, &record);
 
     Ok(record)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_live_snapshot(
+    app: &AppHandle,
+    state: &AppState,
+    base_meta: &(String, String, String, String, String, usize, usize, usize),
+    transfer_start: Instant,
+    transferred_bytes: &AtomicU64,
+    total_bytes: &AtomicU64,
+    transferred_files: &AtomicUsize,
+    skipped_files: &AtomicUsize,
+    failed_files: &AtomicUsize,
+    last_folder: &Mutex<Option<String>>,
+    current_file: Option<String>,
+    current_dest: Option<String>,
+    message: String,
+    last_emit: &std::sync::Mutex<Instant>,
+    force: bool,
+) {
+    if !force {
+        if let Ok(mut last) = last_emit.try_lock() {
+            if last.elapsed() < Duration::from_millis(120) {
+                return;
+            }
+            *last = Instant::now();
+        } else {
+            return;
+        }
+    }
+
+    let cur_bytes = transferred_bytes.load(Ordering::Relaxed);
+    let tot_bytes = total_bytes.load(Ordering::Relaxed);
+    let elapsed = transfer_start.elapsed().as_secs_f64().max(0.05);
+    let speed = cur_bytes as f64 / elapsed;
+    let remaining = tot_bytes.saturating_sub(cur_bytes);
+    let eta = if speed > 100.0 {
+        Some((remaining as f64 / speed) as u64)
+    } else {
+        None
+    };
+
+    let tf = transferred_files.load(Ordering::Relaxed);
+    let sk = skipped_files.load(Ordering::Relaxed);
+    let fl = failed_files.load(Ordering::Relaxed);
+
+    let snap = SyncProgress {
+        task_id: base_meta.0.clone(),
+        card_id: base_meta.1.clone(),
+        card_name: base_meta.2.clone(),
+        stage: SyncStage::Transferring,
+        current_target_id: Some(base_meta.3.clone()),
+        current_target_name: Some(base_meta.4.clone()),
+        target_index: base_meta.5,
+        target_count: base_meta.6,
+        total_files: base_meta.7,
+        completed_files: tf + sk + fl,
+        skipped_files: sk,
+        failed_files: fl,
+        total_bytes: tot_bytes,
+        transferred_bytes: cur_bytes,
+        current_file_name: current_file,
+        current_dest_path: current_dest,
+        current_file_bytes: 0,
+        current_file_total_bytes: 0,
+        speed_bytes_per_sec: speed,
+        eta_secs: eta,
+        last_created_folder: last_folder.lock().await.clone(),
+        message,
+    };
+
+    emit_progress(app, state, &snap).await;
 }
 
 async fn emit_progress(app: &AppHandle, state: &AppState, progress: &SyncProgress) {

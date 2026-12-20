@@ -5,17 +5,30 @@ use crate::storage::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use smb2::{ClientConfig, ErrorKind, SmbClient, Tree};
+use smb2::{ClientConfig, ErrorKind, FileWriter, SmbClient, Tree, WriteBehind};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-const SMB_CHUNK_SIZE: usize = 512 * 1024;
+/// 1 MiB read-ahead chunks fed asynchronously into pipelined SMB2/3 writes.
+const SMB_READ_CHUNK_SIZE: usize = 1024 * 1024;
+/// Number of in-flight pipelined SMB WRITE requests per file writer.
+const SMB_WRITE_BEHIND_DEPTH: usize = 16;
 
-/// Pure-Rust SMB2/SMB3 storage adapter.
-/// Supports 飞牛 fnOS, 群晖 Synology, QNAP, TrueNAS, Windows Share across macOS / Windows / Android.
+struct CachedSmbSession {
+    client: SmbClient,
+    tree: Tree,
+}
+
+/// High-throughput Pure-Rust SMB2/SMB3 storage adapter with:
+/// - Persistent multiplexed SMB3 session reuse across files (eliminates per-file TCP/NTLM handshakes)
+/// - Created-directory cache (eliminates redundant mkdir round-trips)
+/// - Concurrent `FileWriter` pipelining (`WriteBehind::Fixed(16)`) + async read-ahead buffer
+/// - Disabled LZ4 compression for incompressible camera RAW/JPG/MP4 media
 pub struct SmbBackend {
     vendor: String,
     host: String,
@@ -24,6 +37,10 @@ pub struct SmbBackend {
     sub_path: String,
     username: String,
     password: String,
+    /// Persistent cached session for the configured share (reused across all files in a sync job).
+    session: Mutex<Option<CachedSmbSession>>,
+    /// Cache of remote directories already ensured to exist in this session.
+    created_dirs: RwLock<HashSet<String>>,
 }
 
 impl SmbBackend {
@@ -39,7 +56,6 @@ impl SmbBackend {
         let default_port = if port == 0 { 445 } else { port };
         let (clean_host, resolved_port) = parse_clean_host_port(&host, default_port);
 
-        // If user pasted smb://192.168.1.100/Photos/Camera into host and left share empty, recover share!
         let mut clean_share = share.trim().trim_matches('/').trim_matches('\\').to_string();
         let mut clean_sub = normalize_rel_path(&sub_path);
         if clean_share.is_empty() {
@@ -70,6 +86,8 @@ impl SmbBackend {
             sub_path: clean_sub,
             username: username.trim().to_string(),
             password,
+            session: Mutex::new(None),
+            created_dirs: RwLock::new(HashSet::new()),
         }
     }
 
@@ -85,8 +103,11 @@ impl SmbBackend {
         cfg.username = user;
         cfg.password = self.password.clone();
         cfg.domain = domain;
+        // Camera RAW/JPG/MP4 are already compressed; disabling SMB LZ4 avoids wasted CPU per chunk.
+        cfg.compression = false;
+        cfg.auto_reconnect = true;
         cfg.timeout = Duration::from_secs(10);
-        cfg.response_timeout = Some(Duration::from_secs(20));
+        cfg.response_timeout = Some(Duration::from_secs(30));
         cfg
     }
 
@@ -99,16 +120,30 @@ impl SmbBackend {
             .map_err(|e| anyhow!("{}", explain_smb_error(&self.host, self.port, &e)))
     }
 
-    async fn connect_share(&self) -> Result<(SmbClient, Tree)> {
+    async fn connect_fresh_share(&self) -> Result<CachedSmbSession> {
         if self.share.is_empty() {
             bail!("尚未选择共享文件夹，请点击「连接并浏览目录」直接从 NAS 列表中选择");
         }
         let mut client = self.connect_client().await?;
-        let tree = client
-            .connect_share(&self.share)
-            .await
-            .map_err(|e| anyhow!("挂载共享「{}」失败：{}", self.share, explain_smb_error(&self.host, self.port, &e)))?;
-        Ok((client, tree))
+        let tree = client.connect_share(&self.share).await.map_err(|e| {
+            anyhow!(
+                "挂载共享「{}」失败：{}",
+                self.share,
+                explain_smb_error(&self.host, self.port, &e)
+            )
+        })?;
+        Ok(CachedSmbSession { client, tree })
+    }
+
+    /// Borrow or lazily establish the persistent cached `(SmbClient, Tree)` session.
+    async fn ensure_session_locked<'a>(
+        &self,
+        guard: &'a mut Option<CachedSmbSession>,
+    ) -> Result<&'a mut CachedSmbSession> {
+        if guard.is_none() {
+            *guard = Some(self.connect_fresh_share().await?);
+        }
+        Ok(guard.as_mut().unwrap())
     }
 
     fn remote_path(&self, rel_path: &str) -> String {
@@ -121,7 +156,33 @@ impl SmbBackend {
         }
     }
 
-    async fn ensure_dir_on(client: &mut SmbClient, tree: &Tree, dir_path: &str) -> Result<()> {
+    async fn ensure_dir_cached(&self, dir_path: &str) -> Result<()> {
+        if dir_path.is_empty() {
+            return Ok(());
+        }
+        // Fast path: directory already verified/created during this sync session!
+        if self.created_dirs.read().await.contains(dir_path) {
+            return Ok(());
+        }
+
+        let mut guard = self.session.lock().await;
+        let sess = self.ensure_session_locked(&mut guard).await?;
+        let res = Self::ensure_dir_on(&mut sess.client, &sess.tree, dir_path, &self.created_dirs).await;
+        if res.is_err() {
+            // Connection might have gone stale; reconnect once and retry.
+            *guard = None;
+            let sess = self.ensure_session_locked(&mut guard).await?;
+            Self::ensure_dir_on(&mut sess.client, &sess.tree, dir_path, &self.created_dirs).await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_dir_on(
+        client: &mut SmbClient,
+        tree: &Tree,
+        dir_path: &str,
+        cache: &RwLock<HashSet<String>>,
+    ) -> Result<()> {
         if dir_path.is_empty() {
             return Ok(());
         }
@@ -134,9 +195,16 @@ impl SmbBackend {
                 running.push('/');
             }
             running.push_str(seg);
+            if cache.read().await.contains(&running) {
+                continue;
+            }
             match client.create_directory(tree, &running).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Ok(()) => {
+                    cache.write().await.insert(running.clone());
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    cache.write().await.insert(running.clone());
+                }
                 Err(err) => {
                     bail!("SMB 创建目录 \"{}\" 失败: {}", running, err);
                 }
@@ -145,7 +213,27 @@ impl SmbBackend {
         Ok(())
     }
 
-    /// Split a browse path like `"Photos/CameraBackup/2026"` into `("Photos", "CameraBackup/2026")`.
+    /// Open a pipelined `FileWriter` using the persistent cached connection (with 1 automatic reconnect retry),
+    /// then immediately release the session lock so multiple files upload concurrently!
+    async fn open_writer_pooled(&self, full_remote: &str) -> Result<FileWriter> {
+        let mut guard = self.session.lock().await;
+        let sess = self.ensure_session_locked(&mut guard).await?;
+        match sess.client.create_file_writer(&sess.tree, full_remote).await {
+            Ok(writer) => Ok(writer.with_write_behind(WriteBehind::Fixed(SMB_WRITE_BEHIND_DEPTH))),
+            Err(_) => {
+                // Re-establish once in case server dropped idle connection.
+                *guard = None;
+                let sess = self.ensure_session_locked(&mut guard).await?;
+                let writer = sess
+                    .client
+                    .create_file_writer(&sess.tree, full_remote)
+                    .await
+                    .map_err(|e| anyhow!("SMB 创建远程文件 \"{}\" 失败: {}", full_remote, e))?;
+                Ok(writer.with_write_behind(WriteBehind::Fixed(SMB_WRITE_BEHIND_DEPTH)))
+            }
+        }
+    }
+
     fn split_browse_path(browse_path: &str) -> Option<(String, String)> {
         let clean = browse_path.replace('\\', "/");
         let trimmed = clean.trim_matches('/');
@@ -175,7 +263,6 @@ fn is_private_lan_host(host: &str) -> bool {
 }
 
 fn explain_smb_error(host: &str, port: u16, err: &smb2::Error) -> String {
-    // Inspect ConnectFailed attempts to surface exact OS error kinds (critical for macOS Local Network Privacy!).
     if let smb2::Error::ConnectFailed { attempts, .. } = err {
         let kinds: Vec<String> = attempts
             .iter()
@@ -185,6 +272,7 @@ fn explain_smb_error(host: &str, port: u16, err: &smb2::Error) -> String {
             })
             .collect();
         let detail = kinds.join(", ");
+        #[cfg(target_os = "macos")]
         let blocked_or_unreachable = attempts.iter().any(|a| {
             matches!(
                 a.error_kind,
@@ -225,7 +313,10 @@ fn explain_smb_error(host: &str, port: u16, err: &smb2::Error) -> String {
         || lower.contains("wrong password")
     {
         format!("账号或密码认证失败（{raw}）。请检查 NAS 用户名和密码，或确认该账号已在飞牛/群晖中开启 SMB 访问权限。")
-    } else if lower.contains("connection refused") || lower.contains("timed out") || lower.contains("timeout") {
+    } else if lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+    {
         format!("无法连接到 {host}:{port}（{raw}）。请确认：① 电脑/手机与 NAS 在同一局域网；② NAS 后台已开启 SMB 服务；③ IP 地址和端口(445)正确。")
     } else if lower.contains("bad_network_name") {
         format!("共享文件夹名称不存在（{raw}）。请使用「浏览远程目录」从 NAS 共享列表中直接点选。")
@@ -238,6 +329,11 @@ fn explain_smb_error(host: &str, port: u16, err: &smb2::Error) -> String {
 
 #[async_trait]
 impl StorageBackend for SmbBackend {
+    fn recommended_concurrency(&self) -> usize {
+        // 3 concurrent pipelined FileWriters over 1 multiplexed SMB3 connection saturates Wi-Fi 6 / 1GbE cleanly.
+        3
+    }
+
     async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let started = Instant::now();
         let mut client = match self.connect_client().await {
@@ -252,7 +348,6 @@ impl StorageBackend for SmbBackend {
             }
         };
 
-        // If user hasn't picked a share yet, enumerate shares to guide them cleanly!
         if self.share.is_empty() {
             match client.list_shares().await {
                 Ok(shares) => {
@@ -275,7 +370,8 @@ impl StorageBackend for SmbBackend {
                     return Ok(ConnectionTestResult {
                         ok: true,
                         latency_ms: started.elapsed().as_millis() as u64,
-                        message: "NAS SMB 登录认证成功！请进入下一步选择或输入共享文件夹".to_string(),
+                        message: "NAS SMB 登录认证成功！请进入下一步选择或输入共享文件夹"
+                            .to_string(),
                         details: Some(format!("{}:{}", self.host, self.port)),
                     });
                 }
@@ -300,7 +396,9 @@ impl StorageBackend for SmbBackend {
                 };
 
                 if !self.sub_path.is_empty() {
-                    if let Err(err) = Self::ensure_dir_on(&mut client, &tree, &self.sub_path).await
+                    if let Err(err) =
+                        Self::ensure_dir_on(&mut client, &tree, &self.sub_path, &self.created_dirs)
+                            .await
                     {
                         return Ok(ConnectionTestResult {
                             ok: false,
@@ -319,7 +417,6 @@ impl StorageBackend for SmbBackend {
                 })
             }
             Err(err) => {
-                // Helpful hint: show actual available shares on this NAS!
                 let available_hint = match client.list_shares().await {
                     Ok(shares) if !shares.is_empty() => {
                         let names: Vec<String> = shares.into_iter().map(|s| s.name).collect();
@@ -344,7 +441,6 @@ impl StorageBackend for SmbBackend {
         let started = Instant::now();
         let mut client = self.connect_client().await?;
 
-        // Root level: list SMB shares on the NAS!
         let Some((share_name, sub_dir)) = Self::split_browse_path(browse_path) else {
             match client.list_shares().await {
                 Ok(shares) => {
@@ -372,8 +468,6 @@ impl StorageBackend for SmbBackend {
                     });
                 }
                 Err(_) => {
-                    // Login succeeded, but server blocked IPC$/srvsvc share enumeration.
-                    // Still advance to browser so the user can enter a share name and browse inside it!
                     return Ok(RemoteBrowseResult {
                         current_path: String::new(),
                         parent_path: None,
@@ -388,7 +482,6 @@ impl StorageBackend for SmbBackend {
             }
         };
 
-        // Inside a share: connect to it and list subdirectories!
         let mut tree = client
             .connect_share(&share_name)
             .await
@@ -446,19 +539,19 @@ impl StorageBackend for SmbBackend {
             .connect_share(&share_name)
             .await
             .map_err(|e| anyhow!("连接共享「{}」失败：{}", share_name, e))?;
-        Self::ensure_dir_on(&mut client, &tree, &sub_dir).await
+        Self::ensure_dir_on(&mut client, &tree, &sub_dir, &self.created_dirs).await
     }
 
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()> {
-        let (mut client, tree) = self.connect_share().await?;
         let target_dir = self.remote_path(rel_dir);
-        Self::ensure_dir_on(&mut client, &tree, &target_dir).await
+        self.ensure_dir_cached(&target_dir).await
     }
 
     async fn file_exists(&self, rel_path: &str, expected_size: u64) -> Result<bool> {
-        let (mut client, mut tree) = self.connect_share().await?;
         let full = self.remote_path(rel_path);
-        match client.stat(&mut tree, &full).await {
+        let mut guard = self.session.lock().await;
+        let sess = self.ensure_session_locked(&mut guard).await?;
+        match sess.client.stat(&mut sess.tree, &full).await {
             Ok(info) => {
                 if info.is_directory {
                     Ok(false)
@@ -482,41 +575,77 @@ impl StorageBackend for SmbBackend {
         progress_cb: ProgressCallback,
         cancel_token: CancellationToken,
     ) -> Result<UploadOutcome> {
-        let (mut client, tree) = self.connect_share().await?;
         let full_remote = self.remote_path(rel_dest_path);
         if let Some((parent, _)) = full_remote.rsplit_once('/') {
-            Self::ensure_dir_on(&mut client, &tree, parent).await?;
+            self.ensure_dir_cached(parent).await?;
         }
 
-        let mut src = File::open(local_path)
-            .await
-            .with_context(|| format!("打开源文件失败: {}", local_path.display()))?;
+        // Open FileWriter on persistent multiplexed connection, then release mutex immediately!
+        let mut writer = self.open_writer_pooled(&full_remote).await?;
 
-        let mut writer = client
-            .create_file_writer(&tree, &full_remote)
-            .await
-            .map_err(|e| anyhow!("SMB 创建远程文件 \"{}\" 失败: {}", full_remote, e))?;
+        // Async double-buffered read-ahead: read 1 MiB chunks from SD card in background
+        // while SMB2 pipelined writes (WriteBehind::Fixed(16)) stream to the NAS simultaneously!
+        let src_path = local_path.to_path_buf();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(6);
+        let reader_cancel = cancel_token.clone();
 
-        let mut buf = vec![0u8; SMB_CHUNK_SIZE];
+        let reader_task = tokio::spawn(async move {
+            let mut file = match File::open(&src_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            loop {
+                if reader_cancel.is_cancelled() {
+                    break;
+                }
+                let mut buf = vec![0u8; SMB_READ_CHUNK_SIZE];
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.send(Ok(buf)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
         let mut total_written: u64 = 0;
 
-        loop {
+        while let Some(chunk_res) = rx.recv().await {
             if cancel_token.is_cancelled() {
+                drop(rx);
+                reader_task.abort();
                 let _ = writer.abort().await;
-                let _ = client.delete_file(&tree, &full_remote).await;
+                if let Ok(mut guard) = self.session.try_lock() {
+                    if let Some(sess) = guard.as_mut() {
+                        let _ = sess.client.delete_file(&sess.tree, &full_remote).await;
+                    }
+                }
                 bail!("用户已取消同步");
             }
-            let n = src.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            if let Err(err) = writer.write_chunk(&buf[..n]).await {
+            let chunk = chunk_res
+                .with_context(|| format!("读取源文件失败: {}", local_path.display()))?;
+            let len = chunk.len() as u64;
+            if let Err(err) = writer.write_chunk(&chunk).await {
+                drop(rx);
+                reader_task.abort();
                 let _ = writer.abort().await;
                 return Err(anyhow!("SMB 写入数据块失败 ({}): {}", full_remote, err));
             }
-            total_written += n as u64;
-            progress_cb(n as u64);
+            total_written += len;
+            progress_cb(len);
         }
+
+        let _ = reader_task.await;
 
         writer
             .finish()

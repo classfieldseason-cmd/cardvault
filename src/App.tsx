@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Camera,
   FolderTree,
-  HardDrive,
   History,
+  Home,
   Loader2,
   Monitor,
   Server,
@@ -11,13 +11,16 @@ import {
   Zap,
 } from "lucide-react";
 import { api, DEFAULT_CONFIG, isTauriRuntime } from "./api";
+import { CardDetailView } from "./components/CardDetailView";
+import { CardDetectedModal } from "./components/CardDetectedModal";
 import { HistoryView } from "./components/HistoryView";
-import { OffloadView } from "./components/OffloadView";
+import { HomeView } from "./components/HomeView";
 import { RulesView } from "./components/RulesView";
+import { SyncSummaryModal } from "./components/SyncSummaryModal";
 import { TargetsView } from "./components/TargetsView";
 import type {
   AppConfig,
-  AutoSyncCountdownPayload,
+  CardInsertedPayload,
   CardScanResult,
   CardVolume,
   FileTransferEvent,
@@ -26,7 +29,7 @@ import type {
   SyncProgress,
 } from "./types";
 
-type NavTab = "offload" | "targets" | "rules" | "history";
+type NavTab = "home" | "targets" | "rules" | "history";
 
 interface ToastState {
   id: number;
@@ -34,19 +37,38 @@ interface ToastState {
   tone: "info" | "success" | "error";
 }
 
+function defaultTargetSelection(cfg: AppConfig): string[] {
+  const validLast = (cfg.lastUsedTargetIds ?? []).filter((id) =>
+    cfg.targets.some((t) => t.id === id)
+  );
+  if (validLast.length > 0) return validLast;
+  return cfg.targets.filter((t) => t.enabled).map((t) => t.id);
+}
+
 export function App() {
-  const [tab, setTab] = useState<NavTab>("offload");
+  const [tab, setTab] = useState<NavTab>("home");
+  const [detailCardId, setDetailCardId] = useState<string | null>(null);
+
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [cards, setCards] = useState<CardVolume[]>([]);
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<CardScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [scanTick, setScanTick] = useState(0);
   const [selectedTargetIds, setSelectedTargetIds] = useState<string[]>([]);
+
   const [progress, setProgress] = useState<SyncProgress | null>(null);
   const [fileEvents, setFileEvents] = useState<FileTransferEvent[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
-  const [countdown, setCountdown] = useState<AutoSyncCountdownPayload | null>(null);
+
+  // Modal states: SD card inserted popup + Sync completion settlement page
+  const [insertedPrompt, setInsertedPrompt] = useState<CardInsertedPayload | null>(
+    null
+  );
+  const [summaryRecord, setSummaryRecord] = useState<SyncHistoryRecord | null>(
+    null
+  );
+
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const showToast = useCallback(
@@ -66,17 +88,16 @@ export function App() {
     setSelectedTargetIds((prev) => {
       const validPrev = prev.filter((id) => cfg.targets.some((t) => t.id === id));
       if (validPrev.length > 0) return validPrev;
-      return cfg.targets.filter((t) => t.enabled).map((t) => t.id);
+      return defaultTargetSelection(cfg);
     });
   }, []);
 
   const refreshCards = useCallback(async () => {
     const list = await api.listCards();
     setCards(list);
-    setSelectedCardId((prev) => {
-      if (prev && list.some((c) => c.id === prev)) return prev;
-      return list[0]?.id ?? null;
-    });
+    setDetailCardId((prev) =>
+      prev && list.some((c) => c.id === prev) ? prev : null
+    );
   }, []);
 
   const refreshHistory = useCallback(async () => {
@@ -93,7 +114,14 @@ export function App() {
           api.getActiveProgress(),
         ]);
         setPlatform(plat);
-        if (activeProg) setProgress(activeProg);
+        if (
+          activeProg &&
+          ["scanning", "organizing", "transferring", "verifying"].includes(
+            activeProg.stage
+          )
+        ) {
+          setProgress(activeProg);
+        }
         await Promise.all([refreshConfig(), refreshCards(), refreshHistory()]);
       } catch (e) {
         showToast(`初始化失败：${String(e)}`, "error");
@@ -107,25 +135,19 @@ export function App() {
         setFileEvents((prev) => [ev, ...prev].slice(0, 120));
       });
       const u3 = await api.onSyncFinished(async (rec) => {
-        setCountdown(null);
+        setInsertedPrompt(null);
         await Promise.all([refreshConfig(), refreshHistory()]);
-        if (rec.status === "completed") {
-          showToast(
-            `转存完成：新增 ${rec.transferredFiles} 个文件，跳过 ${rec.skippedFiles} 个`,
-            "success"
-          );
-        }
+        // Show dedicated Success & Completion Settlement Page!
+        setSummaryRecord(rec);
       });
       const u4 = await api.onCardsChanged((nextCards) => {
         setCards(nextCards);
-        setSelectedCardId((prev) =>
-          prev && nextCards.some((c) => c.id === prev)
-            ? prev
-            : nextCards[0]?.id ?? null
+        setDetailCardId((prev) =>
+          prev && nextCards.some((c) => c.id === prev) ? prev : null
         );
       });
-      const u5 = await api.onAutoSyncCountdown((payload) => {
-        setCountdown(payload.secondsLeft > 0 ? payload : null);
+      const u5 = await api.onCardInserted((payload) => {
+        setInsertedPrompt(payload);
       });
       unlisteners = [u1, u2, u3, u4, u5];
     })();
@@ -135,16 +157,16 @@ export function App() {
     };
   }, [refreshCards, refreshConfig, refreshHistory, showToast]);
 
-  // Scan selected card whenever selection or organizer/targets change
+  // Scan the card whenever user enters Card Detail view
   useEffect(() => {
-    if (!selectedCardId || !isTauriRuntime()) {
+    if (!detailCardId || !isTauriRuntime()) {
       setScanResult(null);
       return;
     }
     let active = true;
     setScanning(true);
     api
-      .scanCard(selectedCardId)
+      .scanCard(detailCardId)
       .then((res) => {
         if (active) setScanResult(res);
       })
@@ -160,9 +182,14 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [selectedCardId, config.organizer, config.targets.length, progress?.stage, showToast]);
+  }, [detailCardId, config.organizer, config.targets.length, scanTick, showToast]);
 
   const isMobile = platform?.isMobile ?? false;
+
+  const detailCard = useMemo(
+    () => (detailCardId ? cards.find((c) => c.id === detailCardId) ?? null : null),
+    [cards, detailCardId]
+  );
 
   const handleSaveConfig = async (next: AppConfig) => {
     const saved = await api.saveConfig(next);
@@ -174,7 +201,6 @@ export function App() {
       if (isMobile) {
         const updated = await api.pickAndroidSafDirectory();
         setCards(updated);
-        if (updated[0]) setSelectedCardId(updated[0].id);
         showToast("已授权并加载 Android SD/OTG 存储目录", "success");
       } else {
         const picked = await api.pickFolderDialog("选择相机 SD 卡或素材目录");
@@ -182,7 +208,13 @@ export function App() {
           const updated = await api.addCustomSource(picked);
           setCards(updated);
           const added = updated.find((c) => c.mountPath === picked);
-          if (added) setSelectedCardId(added.id);
+          if (added) {
+            setInsertedPrompt({
+              card: added,
+              autoStart: config.autoSyncOnInsert,
+              delaySecs: config.autoSyncDelaySecs || 10,
+            });
+          }
           showToast("已添加存储源目录", "success");
         }
       }
@@ -195,7 +227,7 @@ export function App() {
     try {
       const updated = await api.removeCustomSource(cardId);
       setCards(updated);
-      setSelectedCardId(updated[0]?.id ?? null);
+      if (detailCardId === cardId) setDetailCardId(null);
       showToast("已移除自定义存储源", "info");
     } catch (e) {
       showToast(String(e), "error");
@@ -204,26 +236,36 @@ export function App() {
 
   const handleCreateDemo = async () => {
     try {
-      const [card, target] = await api.createDemoWorkspace();
+      const [card] = await api.createDemoWorkspace();
       await Promise.all([refreshConfig(), refreshCards()]);
-      setSelectedCardId(card.id);
-      setSelectedTargetIds([target.id]);
-      showToast("已生成模拟 Sony SD 卡与本地演练备份库，可直接点击「立即转存」体验！", "success");
+      setInsertedPrompt({
+        card,
+        autoStart: config.autoSyncOnInsert,
+        delaySecs: config.autoSyncDelaySecs || 10,
+      });
+      showToast("已生成模拟 Sony SD 卡，可直接体验自动弹窗与转存！", "success");
     } catch (e) {
       showToast(String(e), "error");
     }
   };
 
-  const handleStartSync = async () => {
-    if (!selectedCardId) return;
-    setFileEvents([]);
-    setCountdown(null);
-    try {
-      await api.startSync(selectedCardId, selectedTargetIds);
-    } catch (e) {
-      showToast(String(e), "error");
-    }
-  };
+  const handleStartSync = useCallback(
+    async (cardId: string, targetIds: string[]) => {
+      if (targetIds.length === 0) {
+        showToast("请至少选择一个同步目标", "error");
+        return;
+      }
+      setInsertedPrompt(null);
+      setFileEvents([]);
+      setSelectedTargetIds(targetIds);
+      try {
+        await api.startSync(cardId, targetIds);
+      } catch (e) {
+        showToast(String(e), "error");
+      }
+    },
+    [showToast]
+  );
 
   const handleCancelSync = async () => {
     try {
@@ -232,13 +274,6 @@ export function App() {
     } catch (e) {
       showToast(String(e), "error");
     }
-  };
-
-  const handleDismissCountdown = async () => {
-    setCountdown(null);
-    const next = { ...config, autoSyncOnInsert: false };
-    await handleSaveConfig(next);
-    showToast("已取消本次自动同步（可在规则页重新开启插卡自动同步）", "info");
   };
 
   const handleOpenFolder = async (targetId: string, subpath?: string | null) => {
@@ -258,15 +293,32 @@ export function App() {
     );
   };
 
+  const handleDoneGoHome = () => {
+    setSummaryRecord(null);
+    setProgress(null);
+    setFileEvents([]);
+    setDetailCardId(null);
+    setTab("home");
+    void refreshCards();
+    void refreshHistory();
+  };
+
   const isRunning =
     progress != null &&
-    ["scanning", "organizing", "transferring", "verifying"].includes(progress.stage);
+    ["scanning", "organizing", "transferring", "verifying"].includes(
+      progress.stage
+    );
 
-  const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: number }[] = [
+  const navItems: {
+    id: NavTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+  }[] = [
     {
-      id: "offload",
-      label: "转存总览",
-      icon: <HardDrive className="w-4 h-4" />,
+      id: "home",
+      label: "首页",
+      icon: <Home className="w-4 h-4" />,
       badge: cards.length > 0 ? cards.length : undefined,
     },
     {
@@ -303,7 +355,13 @@ export function App() {
       <aside className="hidden md:flex md:w-64 lg:w-68 shrink-0 flex-col justify-between border-r border-white/8 bg-[#11141c] p-4">
         <div className="space-y-6">
           {/* Brand */}
-          <div className="flex items-center gap-3 px-2 pt-1">
+          <div
+            onClick={() => {
+              setTab("home");
+              setDetailCardId(null);
+            }}
+            className="cursor-pointer flex items-center gap-3 px-2 pt-1"
+          >
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#2b3240] to-[#161a22] border border-[#e89b3c]/35 flex items-center justify-center shadow-inner">
               <Camera className="w-5 h-5 text-[#e89b3c]" />
             </div>
@@ -324,7 +382,10 @@ export function App() {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setTab(item.id)}
+                  onClick={() => {
+                    setTab(item.id);
+                    if (item.id === "home") setDetailCardId(null);
+                  }}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition ${
                     active
                       ? "bg-[#e89b3c]/15 text-amber-200 border border-[#e89b3c]/30"
@@ -348,12 +409,12 @@ export function App() {
           {/* Active Sync Status Pill */}
           {isRunning && (
             <div
-              onClick={() => setTab("offload")}
+              onClick={() => setTab("home")}
               className="cursor-pointer p-3 rounded-xl bg-[#e89b3c]/12 border border-[#e89b3c]/35 space-y-1.5"
             >
               <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#e89b3c]" />
-                正在转存中...
+                正在高速并发转存...
               </div>
               <div className="text-[11px] text-amber-100/75 truncate">
                 {progress?.currentFileName ?? progress?.message}
@@ -371,7 +432,7 @@ export function App() {
                   config.autoSyncOnInsert ? "text-[#e89b3c]" : "text-zinc-500"
                 }`}
               />
-              插卡自动同步
+              插卡自动倒计时
             </div>
             <button
               onClick={() =>
@@ -408,7 +469,13 @@ export function App() {
 
       {/* Mobile Top Header */}
       <header className="md:hidden sticky top-0 z-30 flex items-center justify-between px-4 py-3 pt-safe bg-[#11141c]/95 backdrop-blur border-b border-white/8">
-        <div className="flex items-center gap-2.5">
+        <div
+          onClick={() => {
+            setTab("home");
+            setDetailCardId(null);
+          }}
+          className="flex items-center gap-2.5"
+        >
           <div className="w-8 h-8 rounded-lg bg-[#1d2330] border border-[#e89b3c]/35 flex items-center justify-center">
             <Camera className="w-4 h-4 text-[#e89b3c]" />
           </div>
@@ -442,36 +509,58 @@ export function App() {
         <div className="max-w-6xl mx-auto">
           {!isTauriRuntime() && (
             <div className="mb-4 px-3.5 py-2 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-sky-200">
-              当前处于纯浏览器界面预览模式；使用 <code className="font-mono-num">pnpm tauri:dev</code> 或打包后的 macOS / Windows / Android 客户端即可启用真机 SD 卡检测、SMB/FTP/WebDAV 与网盘挂载传输。
+              当前处于纯浏览器界面预览模式；使用{" "}
+              <code className="font-mono-num">pnpm tauri:dev</code> 或打包后的
+              macOS / Windows / Android 客户端即可启用真机 SD 卡检测与高速转存。
             </div>
           )}
 
-          {tab === "offload" && (
-            <OffloadView
-              cards={cards}
-              selectedCardId={selectedCardId}
+          {tab === "home" && detailCard ? (
+            <CardDetailView
+              card={detailCard}
               scanResult={scanResult}
               scanning={scanning}
               targets={config.targets}
               selectedTargetIds={selectedTargetIds}
+              lastUsedTargetIds={config.lastUsedTargetIds ?? []}
               progress={progress}
               fileEvents={fileEvents}
-              countdown={countdown}
+              onBackHome={() => setDetailCardId(null)}
+              onRescan={() => setScanTick((n) => n + 1)}
+              onToggleTargetSelection={handleToggleTargetSelection}
+              onStartSync={handleStartSync}
+              onCancelSync={handleCancelSync}
+              onOpenFolder={handleOpenFolder}
+              onGoToTargets={() => setTab("targets")}
+            />
+          ) : tab === "home" ? (
+            <HomeView
+              cards={cards}
+              history={history}
+              progress={progress}
+              fileEvents={fileEvents}
               autoSyncOnInsert={config.autoSyncOnInsert}
               isMobile={isMobile}
-              onSelectCard={setSelectedCardId}
-              onToggleTargetSelection={handleToggleTargetSelection}
+              onOpenCardDetail={(id) => {
+                setSelectedTargetIds(defaultTargetSelection(config));
+                setDetailCardId(id);
+              }}
+              onQuickSyncPrompt={(card) =>
+                setInsertedPrompt({
+                  card,
+                  autoStart: config.autoSyncOnInsert,
+                  delaySecs: config.autoSyncDelaySecs || 10,
+                })
+              }
               onRefreshCards={refreshCards}
               onAddManualFolder={handleAddManualFolder}
               onRemoveManualSource={handleRemoveManualSource}
               onCreateDemo={handleCreateDemo}
-              onStartSync={handleStartSync}
               onCancelSync={handleCancelSync}
-              onDismissCountdown={handleDismissCountdown}
               onOpenFolder={handleOpenFolder}
-              onGoToTargets={() => setTab("targets")}
+              onViewAllHistory={() => setTab("history")}
             />
-          )}
+          ) : null}
 
           {tab === "targets" && (
             <TargetsView
@@ -513,7 +602,10 @@ export function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id);
+                  if (item.id === "home") setDetailCardId(null);
+                }}
                 className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] gap-1 transition ${
                   active ? "text-[#e89b3c] bg-[#e89b3c]/10" : "text-zinc-400"
                 }`}
@@ -525,6 +617,35 @@ export function App() {
           })}
         </div>
       </nav>
+
+      {/* Modal 1: SD Card Detected Popup (Multi-Target + Last-Used Default + 10s Auto-Start) */}
+      {insertedPrompt && !isRunning && (
+        <CardDetectedModal
+          card={insertedPrompt.card}
+          targets={config.targets}
+          lastUsedTargetIds={config.lastUsedTargetIds ?? []}
+          autoStart={insertedPrompt.autoStart}
+          delaySecs={insertedPrompt.delaySecs}
+          onStartSync={handleStartSync}
+          onViewDetails={(cardId) => {
+            setSelectedTargetIds(defaultTargetSelection(config));
+            setTab("home");
+            setDetailCardId(cardId);
+          }}
+          onGoToTargets={() => setTab("targets")}
+          onClose={() => setInsertedPrompt(null)}
+        />
+      )}
+
+      {/* Modal 2: Sync Completion Settlement Page -> Return Home */}
+      {summaryRecord && (
+        <SyncSummaryModal
+          record={summaryRecord}
+          targets={config.targets}
+          onOpenFolder={handleOpenFolder}
+          onDoneGoHome={handleDoneGoHome}
+        />
+      )}
 
       {/* Toast */}
       {toast && (

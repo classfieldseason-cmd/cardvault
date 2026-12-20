@@ -265,10 +265,13 @@ pub struct StorageTarget {
 pub struct AppConfig {
     /// Automatically start syncing when a camera SD card is inserted.
     pub auto_sync_on_insert: bool,
-    /// Countdown seconds before auto-sync starts (gives user time to cancel).
+    /// Countdown seconds before auto-sync starts (gives user time to adjust targets or cancel).
     pub auto_sync_delay_secs: u64,
     /// Also include non-camera removable USB drives in card list.
     pub detect_all_removable: bool,
+    /// Target IDs selected during the most recent sync (pre-checked by default next time).
+    #[serde(default)]
+    pub last_used_target_ids: Vec<String>,
     /// User-registered custom/manual source folders (persisted across restarts).
     pub custom_sources: Vec<CustomSourceEntry>,
     /// Configured storage destinations.
@@ -289,8 +292,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             auto_sync_on_insert: true,
-            auto_sync_delay_secs: 5,
+            auto_sync_delay_secs: 10,
             detect_all_removable: false,
+            last_used_target_ids: Vec::new(),
             custom_sources: Vec::new(),
             targets: Vec::new(),
             organizer: OrganizerRule::default(),
@@ -376,6 +380,8 @@ pub struct SyncHistoryRecord {
     pub failed_files: usize,
     pub transferred_bytes: u64,
     pub avg_speed_bytes_per_sec: f64,
+    #[serde(default)]
+    pub transfer_duration_secs: f64,
     pub primary_target_id: Option<String>,
     pub last_dest_subpath: Option<String>,
     pub errors: Vec<String>,

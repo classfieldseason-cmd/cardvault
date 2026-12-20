@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
-  AutoSyncCountdownPayload,
+  CardInsertedPayload,
   CardScanResult,
   CardVolume,
   ConnectionTestResult,
@@ -24,8 +24,9 @@ export const isTauriRuntime = (): boolean =>
 
 export const DEFAULT_CONFIG: AppConfig = {
   autoSyncOnInsert: true,
-  autoSyncDelaySecs: 5,
+  autoSyncDelaySecs: 10,
   detectAllRemovable: false,
+  lastUsedTargetIds: [],
   customSources: [],
   targets: [],
   organizer: {
@@ -230,11 +231,11 @@ export const api = {
     return listen<CardVolume[]>("cardvault:cards-changed", (e) => cb(e.payload));
   },
 
-  async onAutoSyncCountdown(
-    cb: (payload: AutoSyncCountdownPayload) => void
+  async onCardInserted(
+    cb: (payload: CardInsertedPayload) => void
   ): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
-    return listen<AutoSyncCountdownPayload>("cardvault:auto-sync-countdown", (e) =>
+    return listen<CardInsertedPayload>("cardvault:card-inserted", (e) =>
       cb(e.payload)
     );
   },

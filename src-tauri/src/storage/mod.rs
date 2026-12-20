@@ -77,6 +77,11 @@ pub fn parent_of_rel_path(rel: &str) -> Option<String> {
 
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
+    /// Recommended concurrent file transfers for this backend (e.g., 3 for SMB/WebDAV, 1 for FTP/CloudMount).
+    fn recommended_concurrency(&self) -> usize {
+        1
+    }
+
     /// Test connectivity / mount health and return latency + diagnostic details.
     async fn test_connection(&self) -> Result<ConnectionTestResult>;
 

@@ -12,7 +12,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const STREAM_CHUNK_SIZE: usize = 512 * 1024;
 
 /// Pure-Rust WebDAV storage adapter (works identically on macOS, Windows, and Android).
 /// Ideal for 飞牛 fnOS WebDAV、群晖 Synology WebDAV、Alist / OpenList、坚果云、Nextcloud.
@@ -22,6 +22,7 @@ pub struct WebDavBackend {
     username: String,
     password: String,
     client: Client,
+    created_dirs: tokio::sync::RwLock<HashSet<String>>,
 }
 
 impl WebDavBackend {
@@ -50,6 +51,7 @@ impl WebDavBackend {
             username: username.trim().to_string(),
             password,
             client,
+            created_dirs: tokio::sync::RwLock::new(HashSet::new()),
         })
     }
 
@@ -101,13 +103,22 @@ impl WebDavBackend {
         if clean.is_empty() {
             return Ok(());
         }
+        if self.created_dirs.read().await.contains(&clean) {
+            return Ok(());
+        }
         let mkcol = Method::from_bytes(b"MKCOL")?;
         let mut running = String::new();
+        let mut running_raw = String::new();
         for seg in clean.split('/') {
             if !running.is_empty() {
                 running.push('/');
+                running_raw.push('/');
             }
             running.push_str(&urlencoding::encode(seg));
+            running_raw.push_str(seg);
+            if self.created_dirs.read().await.contains(&running_raw) {
+                continue;
+            }
             let url = format!("{}/{}/", self.endpoint, running);
             let resp = self
                 .apply_auth(self.client.request(mkcol.clone(), &url))
@@ -122,6 +133,7 @@ impl WebDavBackend {
             {
                 bail!("WebDAV 创建目录失败 ({}): HTTP {}", url, status.as_u16());
             }
+            self.created_dirs.write().await.insert(running_raw.clone());
         }
         Ok(())
     }
@@ -273,6 +285,10 @@ fn find_close_tag(lower: &str, from: usize, local_name: &str) -> Option<usize> {
 
 #[async_trait]
 impl StorageBackend for WebDavBackend {
+    fn recommended_concurrency(&self) -> usize {
+        3
+    }
+
     async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let started = Instant::now();
         if self.endpoint.is_empty() {

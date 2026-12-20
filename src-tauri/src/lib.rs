@@ -10,7 +10,8 @@ pub mod state;
 pub mod storage;
 
 use crate::detector::detect_cards;
-use crate::engine::{run_sync_job, EVT_AUTO_SYNC_COUNTDOWN, EVT_CARDS_CHANGED};
+use crate::engine::{EVT_CARDS_CHANGED, EVT_CARD_INSERTED};
+use crate::models::CardVolume;
 use crate::state::AppState;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -20,16 +21,15 @@ use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AutoSyncCountdownPayload {
-    card_id: String,
-    card_name: String,
-    camera_brand: String,
-    seconds_left: u64,
+struct CardInsertedPayload {
+    card: CardVolume,
+    auto_start: bool,
+    delay_secs: u64,
 }
 
 fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        // Seed initial cards so already-inserted cards don't unexpectedly auto-fire on cold boot.
+        // Seed initial cards so already-inserted cards don't unexpectedly pop up on cold boot.
         let initial_cards = {
             let cfg = state.config.read().await;
             let detect_all = cfg.detect_all_removable;
@@ -52,16 +52,15 @@ fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
         }
 
         loop {
-            tokio::time::sleep(Duration::from_millis(2500)).await;
+            tokio::time::sleep(Duration::from_millis(2000)).await;
 
-            let (detect_all, custom, auto_sync, delay_secs, has_enabled_targets) = {
+            let (detect_all, custom, auto_sync, delay_secs) = {
                 let cfg = state.config.read().await;
                 (
                     cfg.detect_all_removable,
                     cfg.custom_sources.clone(),
                     cfg.auto_sync_on_insert,
                     cfg.auto_sync_delay_secs,
-                    cfg.targets.iter().any(|t| t.enabled),
                 )
             };
 
@@ -75,20 +74,21 @@ fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
                 current_cards.iter().map(|c| c.id.clone()).collect();
 
             if current_ids != known_ids {
-                // Remove ejected cards from auto-triggered cache so re-inserting them triggers again!
+                // Remove ejected cards from triggered cache so re-inserting pops up again!
                 {
                     let mut triggered = state.auto_triggered_cards.lock().await;
                     triggered.retain(|id| current_ids.contains(id));
                 }
 
-                // Identify freshly inserted removable camera cards (confidence >= 50).
+                // Identify freshly inserted removable camera cards (or any removable card if detect_all is on).
+                let min_conf = if detect_all { 20 } else { 50 };
                 let newly_inserted: Vec<_> = current_cards
                     .iter()
                     .filter(|c| {
                         !known_ids.contains(&c.id)
                             && c.is_removable
                             && !c.is_manual
-                            && c.confidence >= 50
+                            && c.confidence >= min_conf
                     })
                     .cloned()
                     .collect();
@@ -100,46 +100,28 @@ fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
                 }
                 let _ = app.emit(EVT_CARDS_CHANGED, &current_cards);
 
-                if auto_sync && has_enabled_targets && !state.is_sync_running().await {
+                if !state.is_sync_running().await {
                     if let Some(card) = newly_inserted.into_iter().next() {
-                        let should_trigger = {
+                        let should_prompt = {
                             let mut triggered = state.auto_triggered_cards.lock().await;
                             triggered.insert(card.id.clone())
                         };
-                        if should_trigger {
-                            let app_clone = app.clone();
-                            let state_clone = state.clone();
-                            tauri::async_runtime::spawn(async move {
-                                for sec in (1..=delay_secs).rev() {
-                                    let _ = app_clone.emit(
-                                        EVT_AUTO_SYNC_COUNTDOWN,
-                                        AutoSyncCountdownPayload {
-                                            card_id: card.id.clone(),
-                                            card_name: card.name.clone(),
-                                            camera_brand: card.camera_brand.clone(),
-                                            seconds_left: sec,
-                                        },
-                                    );
-                                    tokio::time::sleep(Duration::from_secs(1)).await;
-                                    // Abort countdown if user turned off auto_sync or started a manual sync.
-                                    let still_auto =
-                                        state_clone.config.read().await.auto_sync_on_insert;
-                                    if !still_auto || state_clone.is_sync_running().await {
-                                        return;
-                                    }
-                                }
-                                let _ = app_clone.emit(
-                                    EVT_AUTO_SYNC_COUNTDOWN,
-                                    AutoSyncCountdownPayload {
-                                        card_id: card.id.clone(),
-                                        card_name: card.name.clone(),
-                                        camera_brand: card.camera_brand.clone(),
-                                        seconds_left: 0,
-                                    },
-                                );
-                                let _ =
-                                    run_sync_job(app_clone, state_clone, card, Vec::new()).await;
-                            });
+                        if should_prompt {
+                            // Bring main window to focus best-effort so the user sees the SD card modal!
+                            #[cfg(not(target_os = "android"))]
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                            let _ = app.emit(
+                                EVT_CARD_INSERTED,
+                                CardInsertedPayload {
+                                    card,
+                                    auto_start: auto_sync,
+                                    delay_secs: if delay_secs == 0 { 10 } else { delay_secs },
+                                },
+                            );
                         }
                     }
                 }

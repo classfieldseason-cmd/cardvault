@@ -10,7 +10,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-const COPY_CHUNK_SIZE: usize = 512 * 1024;
+const COPY_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunks for faster sequential I/O
 
 /// Handles both Local/External Drive targets and Third-Party Mounted Cloud Drives
 /// (CloudDrive2, Alist mount, Rclone mount, RaiDrive, iCloud/OneDrive sync folders).
@@ -155,6 +155,14 @@ impl LocalBackend {
 
 #[async_trait]
 impl StorageBackend for LocalBackend {
+    fn recommended_concurrency(&self) -> usize {
+        if self.is_cloud_mount {
+            1
+        } else {
+            2
+        }
+    }
+
     async fn test_connection(&self) -> Result<ConnectionTestResult> {
         let started = Instant::now();
         let health_msg = match self.check_mount_health() {

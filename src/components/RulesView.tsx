@@ -169,7 +169,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
               onChange={(e) =>
                 setDraft({
                   ...draft,
-                  autoSyncDelaySecs: Math.max(1, Number(e.target.value) || 5),
+                  autoSyncDelaySecs: Math.max(1, Number(e.target.value) || 10),
                 })
               }
               className="w-24 px-2.5 py-1.5 rounded-lg bg-[#161b25] border border-white/10 text-sm text-white font-mono-num focus:outline-none focus:border-[#e89b3c]"
