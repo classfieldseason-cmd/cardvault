@@ -13,10 +13,12 @@ import type {
   OrganizerPreviewItem,
   OrganizerRule,
   PlatformInfo,
+  PortableTargetConnectedPayload,
   RemoteBrowseResult,
   StorageTarget,
   SyncHistoryRecord,
   SyncProgress,
+  TargetRuntimeStatus,
 } from "./types";
 
 export const isTauriRuntime = (): boolean =>
@@ -86,6 +88,15 @@ export const api = {
 
   async ejectCard(cardId: string): Promise<CardVolume[]> {
     return invoke<CardVolume[]>("eject_card", { cardId });
+  },
+
+  async listTargetStatuses(): Promise<TargetRuntimeStatus[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<TargetRuntimeStatus[]>("list_target_statuses");
+  },
+
+  async ejectTargetDrive(targetId: string): Promise<TargetRuntimeStatus[]> {
+    return invoke<TargetRuntimeStatus[]>("eject_target_drive", { targetId });
   },
 
   async createDemoWorkspace(): Promise<[CardVolume, StorageTarget]> {
@@ -241,6 +252,26 @@ export const api = {
     if (!isTauriRuntime()) return () => {};
     return listen<CardInsertedPayload>("cardvault:card-inserted", (e) =>
       cb(e.payload)
+    );
+  },
+
+  async onTargetStatusesChanged(
+    cb: (statuses: TargetRuntimeStatus[]) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<TargetRuntimeStatus[]>(
+      "cardvault:target-statuses-changed",
+      (e) => cb(e.payload)
+    );
+  },
+
+  async onPortableTargetConnected(
+    cb: (payload: PortableTargetConnectedPayload) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PortableTargetConnectedPayload>(
+      "cardvault:portable-target-connected",
+      (e) => cb(e.payload)
     );
   },
 };

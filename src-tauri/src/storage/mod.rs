@@ -112,7 +112,7 @@ pub trait StorageBackend: Send + Sync {
 /// Build a concrete `StorageBackend` from a `StorageTarget`.
 pub fn build_backend(target: &StorageTarget) -> Result<Box<dyn StorageBackend>> {
     match &target.config {
-        TargetConfig::Local { base_path } => Ok(Box::new(local::LocalBackend::new_local(
+        TargetConfig::Local { base_path, .. } => Ok(Box::new(local::LocalBackend::new_local(
             base_path.clone(),
         ))),
         TargetConfig::CloudMount {

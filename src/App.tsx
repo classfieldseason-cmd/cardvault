@@ -17,6 +17,7 @@ import { HistoryView } from "./components/HistoryView";
 import { HomeView } from "./components/HomeView";
 import { RulesView } from "./components/RulesView";
 import { SyncSummaryModal } from "./components/SyncSummaryModal";
+import { TargetModal } from "./components/TargetModal";
 import { TargetsView } from "./components/TargetsView";
 import type {
   AppConfig,
@@ -25,9 +26,12 @@ import type {
   CardVolume,
   FileTransferEvent,
   PlatformInfo,
+  StorageTarget,
   SyncHistoryRecord,
   SyncProgress,
+  TargetRuntimeStatus,
 } from "./types";
+import { resolveDefaultTargetSelection } from "./utils/format";
 
 type NavTab = "home" | "targets" | "rules" | "history";
 
@@ -37,14 +41,6 @@ interface ToastState {
   tone: "info" | "success" | "error";
 }
 
-function defaultTargetSelection(cfg: AppConfig): string[] {
-  const validLast = (cfg.lastUsedTargetIds ?? []).filter((id) =>
-    cfg.targets.some((t) => t.id === id)
-  );
-  if (validLast.length > 0) return validLast;
-  return cfg.targets.filter((t) => t.enabled).map((t) => t.id);
-}
-
 export function App() {
   const [tab, setTab] = useState<NavTab>("home");
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
@@ -52,6 +48,7 @@ export function App() {
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [cards, setCards] = useState<CardVolume[]>([]);
+  const [targetStatuses, setTargetStatuses] = useState<TargetRuntimeStatus[]>([]);
   const [scanResult, setScanResult] = useState<CardScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanTick, setScanTick] = useState(0);
@@ -61,14 +58,18 @@ export function App() {
   const [fileEvents, setFileEvents] = useState<FileTransferEvent[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
 
-  // Modal states: SD card inserted popup + Sync completion settlement page
+  // Modal states: SD card inserted popup + Sync completion settlement page + Quick portable drive target setup
   const [insertedPrompt, setInsertedPrompt] = useState<CardInsertedPayload | null>(
     null
   );
   const [summaryRecord, setSummaryRecord] = useState<SyncHistoryRecord | null>(
     null
   );
+  const [portableSetupCard, setPortableSetupCard] = useState<CardVolume | null>(
+    null
+  );
   const [ejectingCardId, setEjectingCardId] = useState<string | null>(null);
+  const [ejectingTargetId, setEjectingTargetId] = useState<string | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -78,19 +79,25 @@ export function App() {
       setToast({ id, message, tone });
       window.setTimeout(() => {
         setToast((cur) => (cur?.id === id ? null : cur));
-      }, 4200);
+      }, 4500);
     },
     []
   );
 
-  const refreshConfig = useCallback(async () => {
-    const cfg = await api.getConfig();
+  const refreshConfigAndStatuses = useCallback(async () => {
+    const [cfg, statuses] = await Promise.all([
+      api.getConfig(),
+      api.listTargetStatuses(),
+    ]);
     setConfig(cfg);
-    setSelectedTargetIds((prev) => {
-      const validPrev = prev.filter((id) => cfg.targets.some((t) => t.id === id));
-      if (validPrev.length > 0) return validPrev;
-      return defaultTargetSelection(cfg);
-    });
+    setTargetStatuses(statuses);
+    setSelectedTargetIds(
+      resolveDefaultTargetSelection(
+        cfg.targets,
+        statuses,
+        cfg.lastUsedTargetIds ?? []
+      ).ids
+    );
   }, []);
 
   const refreshCards = useCallback(async () => {
@@ -100,6 +107,10 @@ export function App() {
       prev && list.some((c) => c.id === prev) ? prev : null
     );
   }, []);
+
+  const refreshAllState = useCallback(async () => {
+    await Promise.all([refreshConfigAndStatuses(), refreshCards()]);
+  }, [refreshCards, refreshConfigAndStatuses]);
 
   const refreshHistory = useCallback(async () => {
     const items = await api.getHistory();
@@ -123,7 +134,11 @@ export function App() {
         ) {
           setProgress(activeProg);
         }
-        await Promise.all([refreshConfig(), refreshCards(), refreshHistory()]);
+        await Promise.all([
+          refreshConfigAndStatuses(),
+          refreshCards(),
+          refreshHistory(),
+        ]);
       } catch (e) {
         showToast(`初始化失败：${String(e)}`, "error");
       }
@@ -137,7 +152,7 @@ export function App() {
       });
       const u3 = await api.onSyncFinished(async (rec) => {
         setInsertedPrompt(null);
-        await Promise.all([refreshConfig(), refreshHistory()]);
+        await Promise.all([refreshConfigAndStatuses(), refreshHistory()]);
         // Show dedicated Success & Completion Settlement Page!
         setSummaryRecord(rec);
       });
@@ -150,13 +165,22 @@ export function App() {
       const u5 = await api.onCardInserted((payload) => {
         setInsertedPrompt(payload);
       });
-      unlisteners = [u1, u2, u3, u4, u5];
+      const u6 = await api.onTargetStatusesChanged((statuses) => {
+        setTargetStatuses(statuses);
+      });
+      const u7 = await api.onPortableTargetConnected((payload) => {
+        showToast(
+          `已识别移动存储目标「${payload.targetName}」（已就绪，插入相机 SD 卡将优先同步至此硬盘）`,
+          "success"
+        );
+      });
+      unlisteners = [u1, u2, u3, u4, u5, u6, u7];
     })();
 
     return () => {
       unlisteners.forEach((fn) => fn());
     };
-  }, [refreshCards, refreshConfig, refreshHistory, showToast]);
+  }, [refreshCards, refreshConfigAndStatuses, refreshHistory, showToast]);
 
   // Scan the card whenever user enters Card Detail view
   useEffect(() => {
@@ -251,10 +275,36 @@ export function App() {
     }
   };
 
+  const handleSetAsPortableTarget = (card: CardVolume) => {
+    setInsertedPrompt(null);
+    setDetailCardId(null);
+    setPortableSetupCard(card);
+  };
+
+  const handleEjectTargetDrive = async (target: StorageTarget) => {
+    setEjectingTargetId(target.id);
+    try {
+      const statuses = await api.ejectTargetDrive(target.id);
+      setTargetStatuses(statuses);
+      setSelectedTargetIds(
+        resolveDefaultTargetSelection(
+          config.targets,
+          statuses,
+          config.lastUsedTargetIds ?? []
+        ).ids
+      );
+      showToast(`已安全推出移动存储目标「${target.name}」，现在可以拔出硬盘`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setEjectingTargetId(null);
+    }
+  };
+
   const handleCreateDemo = async () => {
     try {
       const [card] = await api.createDemoWorkspace();
-      await Promise.all([refreshConfig(), refreshCards()]);
+      await refreshAllState();
       setInsertedPrompt({
         card,
         autoStart: config.autoSyncOnInsert,
@@ -538,6 +588,7 @@ export function App() {
               scanResult={scanResult}
               scanning={scanning}
               targets={config.targets}
+              targetStatuses={targetStatuses}
               selectedTargetIds={selectedTargetIds}
               lastUsedTargetIds={config.lastUsedTargetIds ?? []}
               progress={progress}
@@ -545,6 +596,7 @@ export function App() {
               ejecting={ejectingCardId === detailCard.id}
               onBackHome={() => setDetailCardId(null)}
               onRescan={() => setScanTick((n) => n + 1)}
+              onSetAsPortableTarget={handleSetAsPortableTarget}
               onEjectCard={handleEjectCard}
               onToggleTargetSelection={handleToggleTargetSelection}
               onStartSync={handleStartSync}
@@ -555,14 +607,23 @@ export function App() {
           ) : tab === "home" ? (
             <HomeView
               cards={cards}
+              targets={config.targets}
+              targetStatuses={targetStatuses}
               history={history}
               progress={progress}
               fileEvents={fileEvents}
               autoSyncOnInsert={config.autoSyncOnInsert}
               isMobile={isMobile}
               ejectingCardId={ejectingCardId}
+              ejectingTargetId={ejectingTargetId}
               onOpenCardDetail={(id) => {
-                setSelectedTargetIds(defaultTargetSelection(config));
+                setSelectedTargetIds(
+                  resolveDefaultTargetSelection(
+                    config.targets,
+                    targetStatuses,
+                    config.lastUsedTargetIds ?? []
+                  ).ids
+                );
                 setDetailCardId(id);
               }}
               onQuickSyncPrompt={(card) =>
@@ -573,13 +634,16 @@ export function App() {
                   manualTrigger: true,
                 })
               }
+              onSetAsPortableTarget={handleSetAsPortableTarget}
               onEjectCard={handleEjectCard}
-              onRefreshCards={refreshCards}
+              onEjectTargetDrive={handleEjectTargetDrive}
+              onRefreshCards={refreshAllState}
               onAddManualFolder={handleAddManualFolder}
               onRemoveManualSource={handleRemoveManualSource}
               onCreateDemo={handleCreateDemo}
               onCancelSync={handleCancelSync}
               onOpenFolder={handleOpenFolder}
+              onGoToTargets={() => setTab("targets")}
               onViewAllHistory={() => setTab("history")}
             />
           ) : null}
@@ -587,8 +651,11 @@ export function App() {
           {tab === "targets" && (
             <TargetsView
               targets={config.targets}
+              targetStatuses={targetStatuses}
               isMobile={isMobile}
-              onRefreshConfig={refreshConfig}
+              ejectingTargetId={ejectingTargetId}
+              onRefreshAll={refreshAllState}
+              onEjectTargetDrive={handleEjectTargetDrive}
               onOpenFolder={handleOpenFolder}
               onToast={showToast}
             />
@@ -643,20 +710,46 @@ export function App() {
       {/* Modal 1: SD Card Detected / Quick Sync Popup */}
       {insertedPrompt && !isRunning && (
         <CardDetectedModal
+          key={`${insertedPrompt.card.id}-${insertedPrompt.manualTrigger ? "m" : "a"}`}
           card={insertedPrompt.card}
           targets={config.targets}
+          targetStatuses={targetStatuses}
           lastUsedTargetIds={config.lastUsedTargetIds ?? []}
           autoStart={insertedPrompt.autoStart}
           delaySecs={insertedPrompt.delaySecs}
           manualTrigger={insertedPrompt.manualTrigger}
           onStartSync={handleStartSync}
+          onSetAsPortableTarget={handleSetAsPortableTarget}
           onViewDetails={(cardId) => {
-            setSelectedTargetIds(defaultTargetSelection(config));
+            setSelectedTargetIds(
+              resolveDefaultTargetSelection(
+                config.targets,
+                targetStatuses,
+                config.lastUsedTargetIds ?? []
+              ).ids
+            );
             setTab("home");
             setDetailCardId(cardId);
           }}
           onGoToTargets={() => setTab("targets")}
           onClose={() => setInsertedPrompt(null)}
+        />
+      )}
+
+      {/* Modal 2: Convert detected portable drive directly into a Portable Storage Target */}
+      {portableSetupCard && (
+        <TargetModal
+          presetPortableCard={portableSetupCard}
+          isMobile={isMobile}
+          onClose={() => setPortableSetupCard(null)}
+          onSaved={async (saved) => {
+            setPortableSetupCard(null);
+            await refreshAllState();
+            showToast(
+              `已将「${saved.name}」设为移动存储目标：后续插入不再触发 SD 卡弹窗，且插入相机 SD 卡时自动优先同步到此盘`,
+              "success"
+            );
+          }}
         />
       )}
 

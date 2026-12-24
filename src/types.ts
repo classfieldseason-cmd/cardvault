@@ -85,6 +85,9 @@ export type TargetConfig =
   | {
       kind: "local";
       basePath: string;
+      isRemovableDrive?: boolean;
+      volumeMountRoot?: string | null;
+      volumeName?: string | null;
     }
   | {
       kind: "cloud_mount";
@@ -271,4 +274,19 @@ export interface MountedVolumeInfo {
   totalBytes: number;
   availableBytes: number;
   likelyCloudOrNas: boolean;
+}
+
+export interface TargetRuntimeStatus {
+  targetId: string;
+  isRemovableDrive: boolean;
+  online: boolean;
+  mountRoot: string | null;
+  totalBytes: number;
+  availableBytes: number;
+}
+
+export interface PortableTargetConnectedPayload {
+  targetId: string;
+  targetName: string;
+  mountRoot: string | null;
 }

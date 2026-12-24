@@ -1,6 +1,7 @@
+use crate::detector::compute_target_statuses;
 use crate::models::{
     CardVolume, ConflictPolicy, FileTransferEvent, LedgerEntry, StorageTarget, SyncHistoryRecord,
-    SyncProgress, SyncStage,
+    SyncProgress, SyncStage, TargetConfig,
 };
 use crate::organizer::suffixed_rel_path;
 use crate::scanner::scan_card_files;
@@ -23,6 +24,63 @@ pub const EVT_FILE_EVENT: &str = "cardvault:file-event";
 pub const EVT_SYNC_FINISHED: &str = "cardvault:sync-finished";
 pub const EVT_CARDS_CHANGED: &str = "cardvault:cards-changed";
 pub const EVT_CARD_INSERTED: &str = "cardvault:card-inserted";
+pub const EVT_TARGET_STATUSES_CHANGED: &str = "cardvault:target-statuses-changed";
+pub const EVT_PORTABLE_TARGET_CONNECTED: &str = "cardvault:portable-target-connected";
+
+fn is_portable_drive_target(t: &StorageTarget) -> bool {
+    matches!(
+        &t.config,
+        TargetConfig::Local {
+            is_removable_drive: true,
+            ..
+        }
+    )
+}
+
+/// Resolve default targets according to priority:
+/// 1. Online & enabled portable storage target(s) FIRST;
+/// 2. Otherwise, last-used non-portable target(s) (e.g. NAS);
+/// 3. Otherwise, any remaining enabled online target(s).
+pub fn resolve_priority_targets(
+    targets: &[StorageTarget],
+    last_used_ids: &[String],
+) -> Vec<StorageTarget> {
+    let statuses = compute_target_statuses(targets);
+    let is_online = |id: &str| {
+        statuses
+            .iter()
+            .find(|s| s.target_id == id)
+            .map(|s| s.online)
+            .unwrap_or(true)
+    };
+
+    // Priority 1: Online & enabled portable drive targets
+    let portable_online: Vec<StorageTarget> = targets
+        .iter()
+        .filter(|t| t.enabled && is_portable_drive_target(t) && is_online(&t.id))
+        .cloned()
+        .collect();
+    if !portable_online.is_empty() {
+        return portable_online;
+    }
+
+    // Priority 2: Last-used targets that are currently online
+    let last_used_online: Vec<StorageTarget> = targets
+        .iter()
+        .filter(|t| last_used_ids.contains(&t.id) && is_online(&t.id))
+        .cloned()
+        .collect();
+    if !last_used_online.is_empty() {
+        return last_used_online;
+    }
+
+    // Priority 3: Any enabled online target
+    targets
+        .iter()
+        .filter(|t| t.enabled && is_online(&t.id))
+        .cloned()
+        .collect()
+}
 
 /// Start a multi-target incremental backup & organization run for the specified card.
 /// Uses persistent backend sessions, directory caches, and concurrent file uploads.
@@ -39,18 +97,7 @@ pub async fn run_sync_job(
     let (targets, rule) = {
         let mut cfg = state.config.write().await;
         let selected: Vec<StorageTarget> = if target_ids.is_empty() {
-            // Fall back to last_used_target_ids if available, else enabled targets.
-            let fallback: Vec<StorageTarget> = cfg
-                .targets
-                .iter()
-                .filter(|t| cfg.last_used_target_ids.contains(&t.id))
-                .cloned()
-                .collect();
-            if !fallback.is_empty() {
-                fallback
-            } else {
-                cfg.targets.iter().filter(|t| t.enabled).cloned().collect()
-            }
+            resolve_priority_targets(&cfg.targets, &cfg.last_used_target_ids)
         } else {
             cfg.targets
                 .iter()
@@ -59,8 +106,15 @@ pub async fn run_sync_job(
                 .collect()
         };
 
-        if !selected.is_empty() {
-            cfg.last_used_target_ids = selected.iter().map(|t| t.id.clone()).collect();
+        // Preserve non-portable fallback targets (e.g. NAS) when syncing exclusively to a portable drive,
+        // so unplugging the portable drive still falls back to the last-used NAS cleanly.
+        let non_portable_ids: Vec<String> = selected
+            .iter()
+            .filter(|t| !is_portable_drive_target(t))
+            .map(|t| t.id.clone())
+            .collect();
+        if !non_portable_ids.is_empty() {
+            cfg.last_used_target_ids = non_portable_ids;
         }
         (selected, cfg.organizer.clone())
     };
@@ -725,4 +779,83 @@ fn emit_file_event(app: &AppHandle, event: FileTransferEvent) {
 async fn clear_cancel(state: &AppState) {
     let mut guard = state.active_cancel.lock().await;
     *guard = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn prioritizes_online_portable_drive_and_falls_back_to_last_used_nas_when_unplugged() {
+        let mounted_ssd = tempdir().unwrap();
+
+        let nas = StorageTarget {
+            id: "tgt_nas".to_string(),
+            name: "飞牛 NAS".to_string(),
+            enabled: true,
+            config: TargetConfig::Smb {
+                vendor: "fnos".to_string(),
+                host: "192.168.31.126".to_string(),
+                port: 445,
+                share: "Photos".to_string(),
+                sub_path: "SD".to_string(),
+                username: "u".to_string(),
+                password: "p".to_string(),
+                local_mount_hint: None,
+            },
+            last_dest_subpath: None,
+            last_sync_at: None,
+            total_synced_files: 0,
+            total_synced_bytes: 0,
+        };
+
+        let online_ssd = StorageTarget {
+            id: "tgt_ssd_online".to_string(),
+            name: "Samsung T7".to_string(),
+            enabled: true,
+            config: TargetConfig::Local {
+                base_path: mounted_ssd.path().to_string_lossy().to_string(),
+                is_removable_drive: true,
+                volume_mount_root: Some(mounted_ssd.path().to_string_lossy().to_string()),
+                volume_name: Some("SamsungT7".to_string()),
+            },
+            last_dest_subpath: None,
+            last_sync_at: None,
+            total_synced_files: 0,
+            total_synced_bytes: 0,
+        };
+
+        // 1. Portable SSD is plugged in -> must take priority over NAS even though NAS is in last_used_ids!
+        let picked = resolve_priority_targets(
+            &[nas.clone(), online_ssd],
+            &["tgt_nas".to_string()],
+        );
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "tgt_ssd_online");
+
+        // 2. Portable SSD is unplugged (path doesn't exist) -> must fall back to last_used NAS!
+        let offline_ssd = StorageTarget {
+            id: "tgt_ssd_offline".to_string(),
+            name: "Unplugged SSD".to_string(),
+            enabled: true,
+            config: TargetConfig::Local {
+                base_path: "/Volumes/__NONEXISTENT_SSD_TEST__/Photos".to_string(),
+                is_removable_drive: true,
+                volume_mount_root: Some("/Volumes/__NONEXISTENT_SSD_TEST__".to_string()),
+                volume_name: Some("__NONEXISTENT_SSD_TEST__".to_string()),
+            },
+            last_dest_subpath: None,
+            last_sync_at: None,
+            total_synced_files: 0,
+            total_synced_bytes: 0,
+        };
+
+        let fallback = resolve_priority_targets(
+            &[nas, offline_ssd],
+            &["tgt_nas".to_string()],
+        );
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "tgt_nas");
+    }
 }

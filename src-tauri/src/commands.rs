@@ -1,9 +1,12 @@
-use crate::detector::{current_platform_name, detect_cards};
-use crate::engine::{run_sync_job, EVT_CARDS_CHANGED};
+use crate::detector::{
+    compute_target_statuses, current_platform_name, detect_cards, infer_volume_mount_root,
+};
+use crate::engine::{run_sync_job, EVT_CARDS_CHANGED, EVT_TARGET_STATUSES_CHANGED};
 use crate::models::{
     AppConfig, CardScanResult, CardVolume, ConnectionTestResult, CustomSourceEntry,
     MountedVolumeInfo, OpenTargetResult, OrganizerPreviewItem, OrganizerRule, PlatformInfo,
     RemoteBrowseResult, StorageTarget, SyncHistoryRecord, SyncProgress, TargetConfig,
+    TargetRuntimeStatus,
 };
 use crate::opener::open_target_destination;
 use crate::organizer::preview_organizer_rule;
@@ -52,18 +55,78 @@ pub async fn save_config(
 
 #[tauri::command]
 pub async fn list_cards(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<CardVolume>> {
-    let (detect_all, custom_sources) = {
+    let (detect_all, custom_sources, targets) = {
         let cfg = state.config.read().await;
-        (cfg.detect_all_removable, cfg.custom_sources.clone())
+        (
+            cfg.detect_all_removable,
+            cfg.custom_sources.clone(),
+            cfg.targets.clone(),
+        )
     };
-    let cards = tokio::task::spawn_blocking(move || detect_cards(detect_all, &custom_sources))
-        .await
-        .map_err(err_str)?;
+    let cards =
+        tokio::task::spawn_blocking(move || detect_cards(detect_all, &custom_sources, &targets))
+            .await
+            .map_err(err_str)?;
     {
         let mut guard = state.detected_cards.write().await;
         *guard = cards.clone();
     }
     Ok(cards)
+}
+
+#[tauri::command]
+pub async fn list_target_statuses(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<Vec<TargetRuntimeStatus>> {
+    let targets = state.config.read().await.targets.clone();
+    tokio::task::spawn_blocking(move || compute_target_statuses(&targets))
+        .await
+        .map_err(err_str)
+}
+
+/// Safely eject a mounted portable storage target drive.
+#[tauri::command]
+pub async fn eject_target_drive(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+) -> CmdResult<Vec<TargetRuntimeStatus>> {
+    if state.is_sync_running().await {
+        return Err("当前有同步任务正在运行，请等待完成或先停止任务后再推出硬盘".to_string());
+    }
+
+    let target = {
+        let cfg = state.config.read().await;
+        cfg.targets.iter().find(|t| t.id == target_id).cloned()
+    }
+    .ok_or_else(|| "找不到指定的存储目标".to_string())?;
+
+    let (mount_root, display_name) = match &target.config {
+        TargetConfig::Local {
+            base_path,
+            volume_mount_root,
+            ..
+        } => {
+            let root = volume_mount_root
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    infer_volume_mount_root(std::path::Path::new(base_path.trim()))
+                        .map(|p| p.to_string_lossy().to_string())
+                })
+                .ok_or_else(|| "该目录不是可推出的外置移动硬盘".to_string())?;
+            (root, target.name.clone())
+        }
+        _ => return Err("仅本地外置移动硬盘支持安全推出".to_string()),
+    };
+
+    tokio::task::spawn_blocking(move || eject_volume_native(&mount_root, &display_name))
+        .await
+        .map_err(err_str)??;
+
+    let statuses = list_target_statuses(state).await?;
+    let _ = app.emit(EVT_TARGET_STATUSES_CHANGED, &statuses);
+    Ok(statuses)
 }
 
 #[tauri::command]
@@ -277,6 +340,9 @@ pub async fn create_demo_workspace(
                 enabled: true,
                 config: TargetConfig::Local {
                     base_path: vault_path_str,
+                    is_removable_drive: false,
+                    volume_mount_root: None,
+                    volume_name: None,
                 },
                 last_dest_subpath: None,
                 last_sync_at: None,
@@ -338,6 +404,7 @@ pub async fn scan_card(
 
 #[tauri::command]
 pub async fn upsert_target(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mut target: StorageTarget,
 ) -> CmdResult<StorageTarget> {
@@ -348,10 +415,45 @@ pub async fn upsert_target(
         return Err("存储目标名称不能为空".to_string());
     }
 
+    // Automatically enrich volume mount metadata for Local targets on external/removable drives.
+    if let TargetConfig::Local {
+        ref base_path,
+        ref mut is_removable_drive,
+        ref mut volume_mount_root,
+        ref mut volume_name,
+    } = target.config
+    {
+        let inferred_root = infer_volume_mount_root(std::path::Path::new(base_path.trim()));
+        if volume_mount_root
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            if let Some(ref root) = inferred_root {
+                *volume_mount_root = Some(root.to_string_lossy().to_string());
+            }
+        }
+        if volume_name
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            if let Some(ref root) = volume_mount_root {
+                let p = PathBuf::from(root);
+                if let Some(lbl) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                    if !lbl.is_empty() {
+                        *volume_name = Some(lbl);
+                    }
+                }
+            }
+        }
+        // Keep user choice for is_removable_drive; if mount root doesn't exist and user unchecked it, clear mount root.
+        let _ = is_removable_drive;
+    }
+
     {
         let mut cfg = state.config.write().await;
         if let Some(pos) = cfg.targets.iter().position(|t| t.id == target.id) {
-            // Preserve stats & last folder if updating an existing target.
             let prev = &cfg.targets[pos];
             if target.last_dest_subpath.is_none() {
                 target.last_dest_subpath = prev.last_dest_subpath.clone();
@@ -367,20 +469,45 @@ pub async fn upsert_target(
         }
     }
     state.save_config().await.map_err(err_str)?;
+
+    // Immediately re-scan cards & target statuses so newly assigned portable drives disappear from SD cards!
+    let updated_cards = list_cards(state.clone()).await?;
+    let updated_statuses = list_target_statuses(state).await?;
+    let _ = app.emit(EVT_CARDS_CHANGED, &updated_cards);
+    let _ = app.emit(EVT_TARGET_STATUSES_CHANGED, &updated_statuses);
+
     Ok(target)
 }
 
 #[tauri::command]
 pub async fn delete_target(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     target_id: String,
 ) -> CmdResult<()> {
     {
         let mut cfg = state.config.write().await;
         cfg.targets.retain(|t| t.id != target_id);
+        cfg.last_used_target_ids.retain(|id| id != &target_id);
     }
     state.save_config().await.map_err(err_str)?;
     state.clear_target_ledger(&target_id).await.map_err(err_str)?;
+
+    // Immediately re-scan cards & target statuses so a cancelled portable drive becomes detectable as a source card again!
+    let updated_cards = list_cards(state.clone()).await?;
+    {
+        // Mark restored cards as already-seen for this plug-in session so cancelling a target
+        // doesn't immediately ambush the user with an auto-countdown popup on the Targets tab.
+        // Once unplugged and re-inserted later, it will pop up normally as an SD card.
+        let mut triggered = state.auto_triggered_cards.lock().await;
+        for c in &updated_cards {
+            triggered.insert(c.id.clone());
+        }
+    }
+    let updated_statuses = list_target_statuses(state).await?;
+    let _ = app.emit(EVT_CARDS_CHANGED, &updated_cards);
+    let _ = app.emit(EVT_TARGET_STATUSES_CHANGED, &updated_statuses);
+
     Ok(())
 }
 

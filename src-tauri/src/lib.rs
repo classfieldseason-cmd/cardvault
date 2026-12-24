@@ -9,8 +9,11 @@ pub mod scanner;
 pub mod state;
 pub mod storage;
 
-use crate::detector::detect_cards;
-use crate::engine::{EVT_CARDS_CHANGED, EVT_CARD_INSERTED};
+use crate::detector::{compute_target_statuses, detect_cards};
+use crate::engine::{
+    EVT_CARDS_CHANGED, EVT_CARD_INSERTED, EVT_PORTABLE_TARGET_CONNECTED,
+    EVT_TARGET_STATUSES_CHANGED,
+};
 use crate::models::CardVolume;
 use crate::state::AppState;
 use serde::Serialize;
@@ -27,19 +30,46 @@ struct CardInsertedPayload {
     delay_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableTargetConnectedPayload {
+    target_id: String,
+    target_name: String,
+    mount_root: Option<String>,
+}
+
 fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        // Seed initial cards so already-inserted cards don't unexpectedly pop up on cold boot.
-        let initial_cards = {
+        // Seed initial cards & online portable targets so cold boot doesn't fire false insert events.
+        let (initial_cards, initial_statuses) = {
             let cfg = state.config.read().await;
             let detect_all = cfg.detect_all_removable;
             let custom = cfg.custom_sources.clone();
-            tokio::task::spawn_blocking(move || detect_cards(detect_all, &custom))
-                .await
-                .unwrap_or_default()
+            let targets = cfg.targets.clone();
+            let targets_for_status = targets.clone();
+            let cards =
+                tokio::task::spawn_blocking(move || detect_cards(detect_all, &custom, &targets))
+                    .await
+                    .unwrap_or_default();
+            let statuses =
+                tokio::task::spawn_blocking(move || compute_target_statuses(&targets_for_status))
+                    .await
+                    .unwrap_or_default();
+            (cards, statuses)
         };
 
         let mut known_ids: HashSet<String> = initial_cards.iter().map(|c| c.id.clone()).collect();
+        let mut known_portable_ids: HashSet<String> = initial_statuses
+            .iter()
+            .filter(|s| s.is_removable_drive)
+            .map(|s| s.target_id.clone())
+            .collect();
+        let mut known_online_portables: HashSet<String> = initial_statuses
+            .iter()
+            .filter(|s| s.is_removable_drive && s.online)
+            .map(|s| s.target_id.clone())
+            .collect();
+
         {
             let mut guard = state.detected_cards.write().await;
             *guard = initial_cards;
@@ -54,33 +84,92 @@ fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
         loop {
             tokio::time::sleep(Duration::from_millis(2000)).await;
 
-            let (detect_all, custom, auto_sync, delay_secs) = {
+            let (detect_all, custom, targets, auto_sync, delay_secs) = {
                 let cfg = state.config.read().await;
                 (
                     cfg.detect_all_removable,
                     cfg.custom_sources.clone(),
+                    cfg.targets.clone(),
                     cfg.auto_sync_on_insert,
                     cfg.auto_sync_delay_secs,
                 )
             };
 
-            let current_cards =
-                match tokio::task::spawn_blocking(move || detect_cards(detect_all, &custom)).await {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
+            let targets_for_cards = targets.clone();
+            let targets_for_statuses = targets.clone();
+            let current_cards = match tokio::task::spawn_blocking(move || {
+                detect_cards(detect_all, &custom, &targets_for_cards)
+            })
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
 
+            let current_statuses = match tokio::task::spawn_blocking(move || {
+                compute_target_statuses(&targets_for_statuses)
+            })
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+
+            // 1. Track portable storage targets coming online/offline (never pops up SD sync dialog!).
+            let current_portable_ids: HashSet<String> = current_statuses
+                .iter()
+                .filter(|s| s.is_removable_drive)
+                .map(|s| s.target_id.clone())
+                .collect();
+            let current_online_portables: HashSet<String> = current_statuses
+                .iter()
+                .filter(|s| s.is_removable_drive && s.online)
+                .map(|s| s.target_id.clone())
+                .collect();
+
+            if current_online_portables != known_online_portables
+                || current_portable_ids != known_portable_ids
+            {
+                // Only toast when a previously-remembered portable target transitions offline -> online
+                // (avoids duplicate toast right after the user creates a target while the drive is plugged in).
+                let newly_connected: Vec<String> = current_online_portables
+                    .difference(&known_online_portables)
+                    .filter(|tid| known_portable_ids.contains(*tid))
+                    .cloned()
+                    .collect();
+
+                known_portable_ids = current_portable_ids;
+                known_online_portables = current_online_portables;
+                let _ = app.emit(EVT_TARGET_STATUSES_CHANGED, &current_statuses);
+
+                for tid in newly_connected {
+                    if let Some(t) = targets.iter().find(|x| x.id == tid) {
+                        let mount_root = current_statuses
+                            .iter()
+                            .find(|s| s.target_id == tid)
+                            .and_then(|s| s.mount_root.clone());
+                        let _ = app.emit(
+                            EVT_PORTABLE_TARGET_CONNECTED,
+                            PortableTargetConnectedPayload {
+                                target_id: t.id.clone(),
+                                target_name: t.name.clone(),
+                                mount_root,
+                            },
+                        );
+                    }
+                }
+            }
+
+            // 2. Track newly inserted SD cards (already excludes registered portable target drives!).
             let current_ids: HashSet<String> =
                 current_cards.iter().map(|c| c.id.clone()).collect();
 
             if current_ids != known_ids {
-                // Remove ejected cards from triggered cache so re-inserting pops up again!
                 {
                     let mut triggered = state.auto_triggered_cards.lock().await;
                     triggered.retain(|id| current_ids.contains(id));
                 }
 
-                // Identify freshly inserted removable camera cards (or any removable card if detect_all is on).
                 let min_conf = if detect_all { 20 } else { 50 };
                 let newly_inserted: Vec<_> = current_cards
                     .iter()
@@ -107,7 +196,6 @@ fn spawn_card_monitor(app: AppHandle, state: Arc<AppState>) {
                             triggered.insert(card.id.clone())
                         };
                         if should_prompt {
-                            // Bring main window to focus best-effort so the user sees the SD card modal!
                             #[cfg(not(target_os = "android"))]
                             if let Some(win) = app.get_webview_window("main") {
                                 let _ = win.unminimize();
@@ -155,9 +243,11 @@ pub fn run() {
             commands::get_config,
             commands::save_config,
             commands::list_cards,
+            commands::list_target_statuses,
             commands::add_custom_source,
             commands::remove_custom_source,
             commands::eject_card,
+            commands::eject_target_drive,
             commands::create_demo_workspace,
             commands::scan_card,
             commands::upsert_target,

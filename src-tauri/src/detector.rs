@@ -1,4 +1,6 @@
-use crate::models::{CardVolume, CustomSourceEntry};
+use crate::models::{
+    CardVolume, CustomSourceEntry, StorageTarget, TargetConfig, TargetRuntimeStatus,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
@@ -140,28 +142,252 @@ pub fn current_platform_name() -> &'static str {
     }
 }
 
-/// Detect all attached camera SD cards, removable volumes, and user-added custom sources.
+/// Infer the top-level external volume mount root for a given path, if it lies on a removable/external mount.
+/// Examples:
+/// - macOS: `/Volumes/SamsungT7/Photos/Backup` -> `Some("/Volumes/SamsungT7")`
+/// - Windows: `E:\CameraBackup\2026` -> `Some("E:\\")`
+/// - Linux: `/media/user/MySSD/Photos` -> `Some("/media/user/MySSD")`
+pub fn infer_volume_mount_root(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rest) = s.strip_prefix("/Volumes/") {
+            let vol = rest.split('/').next().unwrap_or("").trim();
+            if !vol.is_empty() && vol != "Macintosh HD" {
+                return Some(PathBuf::from(format!("/Volumes/{vol}")));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            let drive = s[..2].to_uppercase();
+            if drive != "C:" {
+                return Some(PathBuf::from(format!("{drive}\\")));
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+    {
+        for prefix in ["/run/media/", "/media/", "/mnt/"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let mut parts = rest.split('/').filter(|p| !p.is_empty());
+                if prefix == "/mnt/" {
+                    if let Some(vol) = parts.next() {
+                        return Some(PathBuf::from(format!("/mnt/{vol}")));
+                    }
+                } else if let (Some(user), Some(vol)) = (parts.next(), parts.next()) {
+                    return Some(PathBuf::from(format!("{prefix}{user}/{vol}")));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if let Some(rest) = s.strip_prefix("/storage/") {
+            let vol = rest.split('/').next().unwrap_or("").trim();
+            if !vol.is_empty() && vol != "emulated" && vol != "self" {
+                return Some(PathBuf::from(format!("/storage/{vol}")));
+            }
+        }
+    }
+
+    let _ = s;
+    None
+}
+
+/// Normalize a path string for reliable prefix/equality comparisons across mounts.
+fn canonical_or_clean(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Collect all volume roots / base paths registered as Local or CloudMount storage targets.
+/// Any mounted volume containing or matching one of these paths is a STORAGE DESTINATION,
+/// never an SD card source to be auto-offloaded!
+pub fn extract_target_excluded_paths(targets: &[StorageTarget]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for target in targets {
+        match &target.config {
+            TargetConfig::Local {
+                base_path,
+                volume_mount_root,
+                ..
+            } => {
+                if let Some(root) = volume_mount_root {
+                    let trimmed = root.trim();
+                    if !trimmed.is_empty() {
+                        paths.push(canonical_or_clean(Path::new(trimmed)));
+                    }
+                }
+                let trimmed_base = base_path.trim();
+                if !trimmed_base.is_empty() {
+                    let base = PathBuf::from(trimmed_base);
+                    if let Some(inferred) = infer_volume_mount_root(&base) {
+                        paths.push(canonical_or_clean(&inferred));
+                    }
+                    paths.push(canonical_or_clean(&base));
+                }
+            }
+            TargetConfig::CloudMount { mount_root, .. } => {
+                let trimmed = mount_root.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if let Some(inferred) = infer_volume_mount_root(&p) {
+                        paths.push(canonical_or_clean(&inferred));
+                    }
+                    paths.push(canonical_or_clean(&p));
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
+/// Check if a candidate external volume is already configured as a storage target.
+pub fn is_volume_excluded_by_targets(mount_path: &Path, excluded_paths: &[PathBuf]) -> bool {
+    if excluded_paths.is_empty() {
+        return false;
+    }
+    let candidate = canonical_or_clean(mount_path);
+    excluded_paths.iter().any(|target_path| {
+        // Exact volume match OR target subfolder resides inside this mounted volume
+        candidate == *target_path || target_path.starts_with(&candidate)
+    })
+}
+
+/// Check whether a configured Local/Portable target is currently mounted/online and report space stats.
+pub fn compute_target_statuses(targets: &[StorageTarget]) -> Vec<TargetRuntimeStatus> {
+    #[cfg(not(target_os = "android"))]
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+
+    targets
+        .iter()
+        .map(|target| match &target.config {
+            TargetConfig::Local {
+                base_path,
+                is_removable_drive,
+                volume_mount_root,
+                ..
+            } => {
+                let mount_root_path = volume_mount_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| infer_volume_mount_root(Path::new(base_path.trim())));
+
+                let check_path = mount_root_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(base_path.trim()));
+
+                let mut online = !check_path.as_os_str().is_empty() && check_path.is_dir();
+
+                // Guard against empty macOS `/Volumes/<name>` disconnected mount stub on root device.
+                #[cfg(unix)]
+                if online && *is_removable_drive {
+                    use std::os::unix::fs::MetadataExt;
+                    if let (Ok(m), Ok(sys)) = (fs::metadata(check_path), fs::metadata("/")) {
+                        let s = check_path.to_string_lossy();
+                        if m.dev() == sys.dev()
+                            && (s.starts_with("/Volumes/") || s.starts_with("/mnt/"))
+                        {
+                            let has_entries = fs::read_dir(check_path)
+                                .map(|mut rd| rd.next().is_some())
+                                .unwrap_or(false);
+                            if !has_entries {
+                                online = false;
+                            }
+                        }
+                    }
+                }
+
+                #[allow(unused_mut)]
+                let mut total_bytes = 0u64;
+                #[allow(unused_mut)]
+                let mut available_bytes = 0u64;
+
+                #[cfg(not(target_os = "android"))]
+                if online {
+                    let canon_check = canonical_or_clean(check_path);
+                    for disk in disks.list() {
+                        let mp = canonical_or_clean(disk.mount_point());
+                        if canon_check == mp || canon_check.starts_with(&mp) {
+                            if mp.as_os_str().len() > 1 || total_bytes == 0 {
+                                total_bytes = disk.total_space();
+                                available_bytes = disk.available_space();
+                            }
+                        }
+                    }
+                }
+
+                TargetRuntimeStatus {
+                    target_id: target.id.clone(),
+                    is_removable_drive: *is_removable_drive,
+                    online,
+                    mount_root: mount_root_path.map(|p| p.to_string_lossy().to_string()),
+                    total_bytes,
+                    available_bytes,
+                }
+            }
+            TargetConfig::CloudMount { mount_root, .. } => {
+                let p = Path::new(mount_root.trim());
+                let online = !mount_root.trim().is_empty() && p.is_dir();
+                TargetRuntimeStatus {
+                    target_id: target.id.clone(),
+                    is_removable_drive: false,
+                    online,
+                    mount_root: Some(mount_root.clone()),
+                    total_bytes: 0,
+                    available_bytes: 0,
+                }
+            }
+            // Network targets (SMB / FTP / WebDAV) are treated as available on demand.
+            _ => TargetRuntimeStatus {
+                target_id: target.id.clone(),
+                is_removable_drive: false,
+                online: true,
+                mount_root: None,
+                total_bytes: 0,
+                available_bytes: 0,
+            },
+        })
+        .collect()
+}
+
+/// Detect all attached camera SD cards, removable volumes, and user-added custom sources,
+/// excluding any volumes that have been registered as storage targets.
 pub fn detect_cards(
     detect_all_removable: bool,
     custom_sources: &[CustomSourceEntry],
+    targets: &[StorageTarget],
 ) -> Vec<CardVolume> {
+    let excluded = extract_target_excluded_paths(targets);
     let mut cards = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
 
     #[cfg(not(target_os = "android"))]
     {
-        collect_desktop_volumes(detect_all_removable, &mut cards, &mut seen_paths);
+        collect_desktop_volumes(detect_all_removable, &excluded, &mut cards, &mut seen_paths);
     }
 
     #[cfg(target_os = "android")]
     {
-        collect_android_volumes(detect_all_removable, &mut cards, &mut seen_paths);
+        collect_android_volumes(detect_all_removable, &excluded, &mut cards, &mut seen_paths);
     }
 
     // Append user-registered custom / manual source folders (also used for Android SAF / simulated cards).
     for src in custom_sources {
         let p = PathBuf::from(&src.path);
         if !p.exists() && !src.path.starts_with("content://") {
+            continue;
+        }
+        if p.is_dir() && is_volume_excluded_by_targets(&p, &excluded) {
             continue;
         }
         let canonical = p
@@ -218,6 +444,7 @@ pub fn detect_cards(
 #[cfg(not(target_os = "android"))]
 fn collect_desktop_volumes(
     detect_all_removable: bool,
+    excluded_targets: &[PathBuf],
     cards: &mut Vec<CardVolume>,
     seen_paths: &mut HashSet<String>,
 ) {
@@ -228,7 +455,6 @@ fn collect_desktop_volumes(
         let mount_path = disk.mount_point().to_path_buf();
         let mount_str = mount_path.to_string_lossy().to_string();
 
-        // Filter out OS system mounts.
         if is_system_mount(&mount_str) {
             continue;
         }
@@ -238,8 +464,12 @@ fn collect_desktop_volumes(
             continue;
         }
 
+        // Skip any volume already configured as a storage destination (e.g. portable SSD/HDD).
+        if is_volume_excluded_by_targets(&mount_path, excluded_targets) {
+            continue;
+        }
+
         let (camera_brand, confidence, media_roots) = inspect_camera_signature(&mount_path);
-        // Include if it looks like a camera card OR user enabled detect_all_removable.
         if confidence < 30 && !detect_all_removable {
             continue;
         }
@@ -293,7 +523,6 @@ fn collect_desktop_volumes(
                 if !path.is_dir() {
                     continue;
                 }
-                // Skip symlinks pointing to `/` (e.g., Macintosh HD).
                 if let Ok(target) = fs::read_link(&path) {
                     if target == Path::new("/") {
                         continue;
@@ -301,6 +530,9 @@ fn collect_desktop_volumes(
                 }
                 let mount_str = path.to_string_lossy().to_string();
                 if is_system_mount(&mount_str) {
+                    continue;
+                }
+                if is_volume_excluded_by_targets(&path, excluded_targets) {
                     continue;
                 }
                 let canonical = path
@@ -343,11 +575,10 @@ fn collect_desktop_volumes(
 #[cfg(target_os = "android")]
 fn collect_android_volumes(
     detect_all_removable: bool,
+    excluded_targets: &[PathBuf],
     cards: &mut Vec<CardVolume>,
     seen_paths: &mut HashSet<String>,
 ) {
-    // On Android, external SD cards & USB OTG drives mount under /storage/<VOLUME-UUID>
-    // (accessible directly when MANAGE_EXTERNAL_STORAGE is granted, or via SAF custom_sources).
     let storage_root = Path::new("/storage");
     if let Ok(entries) = fs::read_dir(storage_root) {
         for entry in entries.flatten() {
@@ -357,6 +588,9 @@ fn collect_android_volumes(
             }
             let path = entry.path();
             if !path.is_dir() {
+                continue;
+            }
+            if is_volume_excluded_by_targets(&path, excluded_targets) {
                 continue;
             }
             let mount_str = path.to_string_lossy().to_string();
@@ -461,5 +695,35 @@ mod tests {
         let (brand, score, _) = inspect_camera_signature(dir.path());
         assert!(brand.contains("Fujifilm"));
         assert!(score >= 90);
+    }
+
+    #[test]
+    fn excludes_registered_portable_drive_and_restores_when_unset() {
+        let ssd_root = tempdir().unwrap();
+        let backup_sub = ssd_root.path().join("CameraBackup");
+        fs::create_dir_all(&backup_sub).unwrap();
+
+        let target = StorageTarget {
+            id: "tgt_ssd".to_string(),
+            name: "Samsung T7".to_string(),
+            enabled: true,
+            config: TargetConfig::Local {
+                base_path: backup_sub.to_string_lossy().to_string(),
+                is_removable_drive: true,
+                volume_mount_root: Some(ssd_root.path().to_string_lossy().to_string()),
+                volume_name: Some("SamsungT7".to_string()),
+            },
+            last_dest_subpath: None,
+            last_sync_at: None,
+            total_synced_files: 0,
+            total_synced_bytes: 0,
+        };
+
+        let excluded = extract_target_excluded_paths(&[target]);
+        assert!(is_volume_excluded_by_targets(ssd_root.path(), &excluded));
+
+        // Once cancelled/removed from targets, the drive is no longer excluded!
+        let empty_excluded = extract_target_excluded_paths(&[]);
+        assert!(!is_volume_excluded_by_targets(ssd_root.path(), &empty_excluded));
     }
 }

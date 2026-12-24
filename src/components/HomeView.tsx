@@ -8,11 +8,13 @@ import {
   Clock,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   History,
   Loader2,
   MemoryStick,
   Play,
   RefreshCw,
+  Settings2,
   Smartphone,
   Sparkles,
   Trash2,
@@ -21,54 +23,71 @@ import {
 import type {
   CardVolume,
   FileTransferEvent,
+  StorageTarget,
   SyncHistoryRecord,
   SyncProgress,
+  TargetRuntimeStatus,
 } from "../types";
 import {
   formatBytes,
   formatSpeed,
   formatTime,
+  isPortableTarget,
+  isTargetOnline,
   stageLabel,
+  targetAddressSummary,
 } from "../utils/format";
 import { LiveProgressCard } from "./LiveProgressCard";
 
 interface HomeViewProps {
   cards: CardVolume[];
+  targets: StorageTarget[];
+  targetStatuses: TargetRuntimeStatus[];
   history: SyncHistoryRecord[];
   progress: SyncProgress | null;
   fileEvents: FileTransferEvent[];
   autoSyncOnInsert: boolean;
   isMobile: boolean;
   ejectingCardId: string | null;
+  ejectingTargetId: string | null;
   onOpenCardDetail: (cardId: string) => void;
   onQuickSyncPrompt: (card: CardVolume) => void;
+  onSetAsPortableTarget: (card: CardVolume) => void;
   onEjectCard: (card: CardVolume) => Promise<void>;
+  onEjectTargetDrive: (target: StorageTarget) => Promise<void>;
   onRefreshCards: () => Promise<void>;
   onAddManualFolder: () => Promise<void>;
   onRemoveManualSource: (cardId: string) => Promise<void>;
   onCreateDemo: () => Promise<void>;
   onCancelSync: () => Promise<void>;
   onOpenFolder: (targetId: string, subpath?: string | null) => Promise<void>;
+  onGoToTargets: () => void;
   onViewAllHistory: () => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
   cards,
+  targets,
+  targetStatuses,
   history,
   progress,
   fileEvents,
   autoSyncOnInsert,
   isMobile,
   ejectingCardId,
+  ejectingTargetId,
   onOpenCardDetail,
   onQuickSyncPrompt,
+  onSetAsPortableTarget,
   onEjectCard,
+  onEjectTargetDrive,
   onRefreshCards,
   onAddManualFolder,
   onRemoveManualSource,
   onCreateDemo,
   onCancelSync,
   onOpenFolder,
+  onGoToTargets,
   onViewAllHistory,
 }) => {
   const isRunning =
@@ -76,6 +95,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
     ["scanning", "organizing", "transferring", "verifying"].includes(
       progress.stage
     );
+
+  const onlinePortableTargets = targets.filter(
+    (t) => isPortableTarget(t) && isTargetOnline(t, targetStatuses)
+  );
 
   return (
     <div className="space-y-7">
@@ -120,6 +143,96 @@ export const HomeView: React.FC<HomeViewProps> = ({
           onCancelSync={onCancelSync}
           onOpenFolder={onOpenFolder}
         />
+      )}
+
+      {/* Connected Portable Storage Targets Banner */}
+      {onlinePortableTargets.length > 0 && (
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-200">
+              <HardDrive className="w-4 h-4 text-emerald-400" />
+              已接入的移动存储目标（同步优先 · {onlinePortableTargets.length}）
+            </div>
+            <button
+              type="button"
+              onClick={onGoToTargets}
+              className="text-[11px] text-zinc-400 hover:text-emerald-300 flex items-center gap-1 transition"
+            >
+              <Settings2 className="w-3 h-3" />
+              管理 / 取消目标
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {onlinePortableTargets.map((target) => {
+              const status = targetStatuses.find((s) => s.targetId === target.id);
+              const isEjecting = ejectingTargetId === target.id;
+              return (
+                <div
+                  key={target.id}
+                  className="rounded-2xl border border-emerald-500/35 bg-gradient-to-r from-[#132022] to-[#141a24] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400 shrink-0">
+                      <HardDrive className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-sm font-semibold text-white truncate">
+                          {target.name}
+                        </span>
+                        {target.enabled ? (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 flex items-center gap-1">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                            已接入 · 同步优先
+                          </span>
+                        ) : (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-700/60 text-zinc-300 border border-white/10">
+                            已暂停
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 font-mono-num truncate mt-0.5">
+                        {targetAddressSummary(target.config)}
+                        {status && status.totalBytes > 0
+                          ? ` · 可用 ${formatBytes(status.availableBytes)}`
+                          : ""}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenFolder(target.id, target.lastDestSubpath)}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/30 text-[11px] font-medium flex items-center gap-1 transition"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      打开
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onEjectTargetDrive(target)}
+                      disabled={isRunning || isEjecting}
+                      title="安全推出移动硬盘"
+                      className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-200 border border-white/10 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+                    >
+                      {isEjecting ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ArrowUpFromLine className="w-3 h-3 text-emerald-400" />
+                      )}
+                      推出
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-zinc-500">
+            此移动硬盘已被记住为优先存储目标，插入时不会触发 SD 卡备份弹窗；插入相机 SD 卡后将优先同步至此硬盘，拔出后自动回退到上次使用的 NAS。
+          </p>
+        </section>
       )}
 
       {/* Section 1: Empty State or Detected SD Card List */}
@@ -251,7 +364,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
                   {/* Card footer actions */}
                   <div className="pt-3 border-t border-white/8 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={(e) => {
@@ -266,28 +379,44 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       </button>
 
                       {card.isRemovable && !card.isManual && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onEjectCard(card);
-                          }}
-                          disabled={isRunning || ejectingCardId === card.id}
-                          title="安全推出存储卡"
-                          className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-200 hover:text-white border border-white/10 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
-                        >
-                          {ejectingCardId === card.id ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <ArrowUpFromLine className="w-3 h-3" />
-                          )}
-                          推出
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSetAsPortableTarget(card);
+                            }}
+                            disabled={isRunning || ejectingCardId === card.id}
+                            title="将此移动硬盘设为优先存储目标，不再作为 SD 卡触发同步"
+                            className="px-2.5 py-1.5 rounded-lg bg-sky-500/12 hover:bg-sky-500/22 text-sky-200 border border-sky-500/30 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+                          >
+                            <HardDrive className="w-3 h-3" />
+                            设为目标
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onEjectCard(card);
+                            }}
+                            disabled={isRunning || ejectingCardId === card.id}
+                            title="安全推出存储卡"
+                            className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-200 hover:text-white border border-white/10 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+                          >
+                            {ejectingCardId === card.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <ArrowUpFromLine className="w-3 h-3" />
+                            )}
+                            推出
+                          </button>
+                        </>
                       )}
                     </div>
 
-                    <span className="text-xs text-zinc-400 group-hover:text-amber-300 flex items-center gap-0.5 transition">
-                      进入详情
+                    <span className="text-xs text-zinc-400 group-hover:text-amber-300 flex items-center gap-0.5 transition shrink-0">
+                      详情
                       <ChevronRight className="w-4 h-4" />
                     </span>
                   </div>

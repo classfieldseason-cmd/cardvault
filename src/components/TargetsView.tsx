@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  ArrowUpFromLine,
   CheckCircle2,
   Cloud,
   FolderOpen,
@@ -10,15 +11,24 @@ import {
   Plus,
   RotateCcw,
   Server,
+  Sparkles,
   Trash2,
+  Undo2,
   Wifi,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
-import type { ConnectionTestResult, StorageTarget } from "../types";
+import type {
+  ConnectionTestResult,
+  StorageTarget,
+  TargetRuntimeStatus,
+} from "../types";
 import {
   formatBytes,
   formatTime,
+  isPortableTarget,
+  isTargetOnline,
+  sortTargetsByPriority,
   targetAddressSummary,
   targetKindLabel,
 } from "../utils/format";
@@ -26,14 +36,17 @@ import { TargetModal } from "./TargetModal";
 
 interface TargetsViewProps {
   targets: StorageTarget[];
+  targetStatuses: TargetRuntimeStatus[];
   isMobile: boolean;
-  onRefreshConfig: () => Promise<void>;
+  ejectingTargetId: string | null;
+  onRefreshAll: () => Promise<void>;
+  onEjectTargetDrive: (target: StorageTarget) => Promise<void>;
   onOpenFolder: (targetId: string, subpath?: string | null) => Promise<void>;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-function TargetIcon({ kind }: { kind: StorageTarget["config"]["kind"] }) {
-  switch (kind) {
+function TargetIcon({ target }: { target: StorageTarget }) {
+  switch (target.config.kind) {
     case "smb":
       return <Server className="w-5 h-5 text-amber-400" />;
     case "cloud_mount":
@@ -43,14 +56,23 @@ function TargetIcon({ kind }: { kind: StorageTarget["config"]["kind"] }) {
     case "web_dav":
       return <Globe className="w-5 h-5 text-violet-400" />;
     case "local":
-      return <HardDrive className="w-5 h-5 text-zinc-300" />;
+      return (
+        <HardDrive
+          className={`w-5 h-5 ${
+            target.config.isRemovableDrive ? "text-emerald-400" : "text-zinc-300"
+          }`}
+        />
+      );
   }
 }
 
 export const TargetsView: React.FC<TargetsViewProps> = ({
   targets,
+  targetStatuses,
   isMobile,
-  onRefreshConfig,
+  ejectingTargetId,
+  onRefreshAll,
+  onEjectTargetDrive,
   onOpenFolder,
   onToast,
 }) => {
@@ -58,14 +80,16 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
     undefined
   );
   const [testingId, setTestingId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>(
-    {}
-  );
+  const [testResults, setTestResults] = useState<
+    Record<string, ConnectionTestResult>
+  >({});
+
+  const sortedTargets = sortTargetsByPriority(targets, targetStatuses);
 
   const handleToggle = async (target: StorageTarget) => {
     try {
       await api.toggleTarget(target.id, !target.enabled);
-      await onRefreshConfig();
+      await onRefreshAll();
     } catch (e) {
       onToast(String(e), "error");
     }
@@ -84,11 +108,19 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
     }
   };
 
-  const handleDelete = async (target: StorageTarget) => {
+  const handleDeleteOrRevert = async (target: StorageTarget) => {
+    const portable = isPortableTarget(target);
     try {
       await api.deleteTarget(target.id);
-      await onRefreshConfig();
-      onToast(`已删除存储目标「${target.name}」`, "info");
+      await onRefreshAll();
+      if (portable) {
+        onToast(
+          `已取消「${target.name}」的移动存储目标身份，现在可重新作为 SD 卡 / 源设备读取备份`,
+          "success"
+        );
+      } else {
+        onToast(`已删除存储目标「${target.name}」`, "info");
+      }
     } catch (e) {
       onToast(String(e), "error");
     }
@@ -109,7 +141,7 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
         <div>
           <h1 className="text-xl font-semibold text-white">存储目标</h1>
           <p className="text-xs text-zinc-400 mt-1">
-            配置 NAS SMB（飞牛/群晖等）、FTP/FTPS、WebDAV、第三方网盘挂载或外置硬盘，支持多目标同时备份
+            管理 NAS（飞牛/群晖 SMB、FTP、WebDAV）、移动硬盘与网盘挂载；接入移动存储目标时自动优先同步，未接入时回退到上次使用的 NAS
           </p>
         </div>
         <button
@@ -121,14 +153,14 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
         </button>
       </div>
 
-      {targets.length === 0 ? (
+      {sortedTargets.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-white/12 bg-[#13171f] p-10 text-center">
           <div className="w-12 h-12 rounded-2xl bg-[#e89b3c]/12 border border-[#e89b3c]/25 mx-auto flex items-center justify-center text-[#e89b3c] mb-4">
             <Server className="w-6 h-6" />
           </div>
           <h3 className="text-sm font-medium text-white">尚未添加备份存储目标</h3>
           <p className="text-xs text-zinc-400 max-w-md mx-auto mt-1.5 leading-relaxed">
-            支持局域网 NAS（飞牛 fnOS、群晖 Synology、威联通）SMB2/3 直连、FTP/FTPS、WebDAV，以及 CloudDrive2 / Alist / Rclone 等网盘挂载目录。
+            支持局域网 NAS（飞牛 fnOS、群晖 Synology、威联通）SMB2/3、外置移动硬盘（接入优先）、FTP/FTPS、WebDAV，以及 CloudDrive2 / Alist / Rclone 等网盘挂载目录。
           </p>
           <button
             onClick={() => setModalTarget(null)}
@@ -140,13 +172,19 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {targets.map((target) => {
+          {sortedTargets.map((target) => {
             const testRes = testResults[target.id];
+            const portable = isPortableTarget(target);
+            const online = isTargetOnline(target, targetStatuses);
+            const status = targetStatuses.find((s) => s.targetId === target.id);
+
             return (
               <div
                 key={target.id}
                 className={`rounded-2xl border p-4 transition ${
-                  target.enabled
+                  portable && online && target.enabled
+                    ? "bg-[#151d24] border-emerald-500/35"
+                    : target.enabled
                     ? "bg-[#151a23] border-white/12"
                     : "bg-[#11141c] border-white/6 opacity-70"
                 }`}
@@ -154,20 +192,37 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-3 min-w-0">
                     <div className="w-10 h-10 rounded-xl bg-[#1d2432] border border-white/8 flex items-center justify-center shrink-0">
-                      <TargetIcon kind={target.config.kind} />
+                      <TargetIcon target={target} />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <h3 className="text-sm font-semibold text-white truncate">
                           {target.name}
                         </h3>
                         <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-zinc-300 border border-white/10">
                           {targetKindLabel(target.config)}
                         </span>
+                        {portable && online && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/18 text-emerald-300 border border-emerald-500/35 flex items-center gap-1">
+                            <Sparkles className="w-2.5 h-2.5" />
+                            已接入 · 同步优先
+                          </span>
+                        )}
+                        {portable && !online && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-700/60 text-zinc-400 border border-white/10">
+                            未接入
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-zinc-400 font-mono-num truncate mt-1">
                         {targetAddressSummary(target.config)}
                       </p>
+                      {portable && online && status && status.totalBytes > 0 && (
+                        <p className="text-[11px] text-emerald-300/80 font-mono-num mt-0.5">
+                          可用空间 {formatBytes(status.availableBytes)} / 共{" "}
+                          {formatBytes(status.totalBytes)}
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -240,26 +295,56 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
 
                 {/* Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-2 mt-4 pt-3 border-t border-white/6">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       onClick={() => onOpenFolder(target.id, target.lastDestSubpath)}
-                      className="px-3 py-1.5 rounded-lg bg-[#e89b3c]/15 hover:bg-[#e89b3c]/25 text-amber-200 border border-[#e89b3c]/30 text-xs font-medium flex items-center gap-1.5 transition"
+                      disabled={portable && !online}
+                      className="px-3 py-1.5 rounded-lg bg-[#e89b3c]/15 hover:bg-[#e89b3c]/25 text-amber-200 border border-[#e89b3c]/30 text-xs font-medium flex items-center gap-1.5 transition disabled:opacity-40"
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
-                      一键打开文件夹
+                      打开文件夹
                     </button>
-                    <button
-                      onClick={() => handleTest(target)}
-                      disabled={testingId === target.id}
-                      className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 text-zinc-200 text-xs flex items-center gap-1 transition disabled:opacity-50"
-                    >
-                      {testingId === target.id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Wifi className="w-3.5 h-3.5" />
-                      )}
-                      测试
-                    </button>
+
+                    {portable && online && (
+                      <button
+                        onClick={() => void onEjectTargetDrive(target)}
+                        disabled={ejectingTargetId === target.id}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 text-zinc-200 text-xs flex items-center gap-1 transition disabled:opacity-40"
+                      >
+                        {ejectingTargetId === target.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ArrowUpFromLine className="w-3.5 h-3.5 text-emerald-400" />
+                        )}
+                        推出
+                      </button>
+                    )}
+
+                    {!portable && (
+                      <button
+                        onClick={() => handleTest(target)}
+                        disabled={testingId === target.id}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 text-zinc-200 text-xs flex items-center gap-1 transition disabled:opacity-50"
+                      >
+                        {testingId === target.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Wifi className="w-3.5 h-3.5" />
+                        )}
+                        测试
+                      </button>
+                    )}
+
+                    {portable && (
+                      <button
+                        onClick={() => void handleDeleteOrRevert(target)}
+                        title="取消作为存储目标，恢复为普通可识别的 SD 卡 / 源设备"
+                        className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-amber-500/15 text-zinc-300 hover:text-amber-200 border border-white/8 text-[11px] flex items-center gap-1 transition"
+                      >
+                        <Undo2 className="w-3 h-3" />
+                        取消目标（恢复为源设备）
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1">
@@ -277,13 +362,15 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
                     >
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
-                    <button
-                      onClick={() => handleDelete(target)}
-                      title="删除目标"
-                      className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {!portable && (
+                      <button
+                        onClick={() => void handleDeleteOrRevert(target)}
+                        title="删除目标"
+                        className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -299,7 +386,7 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
           onClose={() => setModalTarget(undefined)}
           onSaved={async () => {
             setModalTarget(undefined);
-            await onRefreshConfig();
+            await onRefreshAll();
             onToast("存储目标已保存", "success");
           }}
         />

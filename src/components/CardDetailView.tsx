@@ -10,6 +10,7 @@ import {
   MemoryStick,
   Play,
   RefreshCw,
+  Sparkles,
 } from "lucide-react";
 import type {
   CardScanResult,
@@ -17,10 +18,14 @@ import type {
   FileTransferEvent,
   StorageTarget,
   SyncProgress,
+  TargetRuntimeStatus,
 } from "../types";
 import {
   formatBytes,
+  isPortableTarget,
+  isTargetOnline,
   mediaKindBadgeClass,
+  sortTargetsByPriority,
   targetAddressSummary,
   targetKindLabel,
 } from "../utils/format";
@@ -31,6 +36,7 @@ interface CardDetailViewProps {
   scanResult: CardScanResult | null;
   scanning: boolean;
   targets: StorageTarget[];
+  targetStatuses: TargetRuntimeStatus[];
   selectedTargetIds: string[];
   lastUsedTargetIds: string[];
   progress: SyncProgress | null;
@@ -38,6 +44,7 @@ interface CardDetailViewProps {
   ejecting: boolean;
   onBackHome: () => void;
   onRescan: () => void;
+  onSetAsPortableTarget: (card: CardVolume) => void;
   onEjectCard: (card: CardVolume) => Promise<void>;
   onToggleTargetSelection: (targetId: string) => void;
   onStartSync: (cardId: string, targetIds: string[]) => Promise<void>;
@@ -51,6 +58,7 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
   scanResult,
   scanning,
   targets,
+  targetStatuses,
   selectedTargetIds,
   lastUsedTargetIds,
   progress,
@@ -58,6 +66,7 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
   ejecting,
   onBackHome,
   onRescan,
+  onSetAsPortableTarget,
   onEjectCard,
   onToggleTargetSelection,
   onStartSync,
@@ -70,6 +79,12 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
     ["scanning", "organizing", "transferring", "verifying"].includes(
       progress.stage
     );
+
+  const sortedTargets = sortTargetsByPriority(targets, targetStatuses);
+  const activeOnlineSelectedIds = selectedTargetIds.filter((id) => {
+    const t = targets.find((x) => x.id === id);
+    return t != null && isTargetOnline(t, targetStatuses);
+  });
 
   const usedBytes = Math.max(0, card.totalBytes - card.availableBytes);
   const usedPct =
@@ -105,7 +120,7 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
           <button
             onClick={onRescan}
             disabled={scanning}
@@ -115,18 +130,29 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
             重新扫描 EXIF
           </button>
           {card.isRemovable && !card.isManual && (
-            <button
-              onClick={() => void onEjectCard(card)}
-              disabled={isRunning || ejecting}
-              className="px-3 py-2 rounded-xl bg-white/8 hover:bg-white/14 text-zinc-100 text-xs flex items-center gap-1.5 border border-white/12 transition disabled:opacity-40"
-            >
-              {ejecting ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <ArrowUpFromLine className="w-3.5 h-3.5 text-amber-400" />
-              )}
-              安全推出
-            </button>
+            <>
+              <button
+                onClick={() => onSetAsPortableTarget(card)}
+                disabled={isRunning || ejecting}
+                title="将此移动硬盘设为优先存储目标，不再作为 SD 卡触发同步"
+                className="px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs flex items-center gap-1.5 border border-sky-500/35 transition disabled:opacity-40"
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                设为移动存储目标
+              </button>
+              <button
+                onClick={() => void onEjectCard(card)}
+                disabled={isRunning || ejecting}
+                className="px-3 py-2 rounded-xl bg-white/8 hover:bg-white/14 text-zinc-100 text-xs flex items-center gap-1.5 border border-white/12 transition disabled:opacity-40"
+              >
+                {ejecting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ArrowUpFromLine className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                安全推出
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -327,17 +353,25 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
               </div>
             ) : (
               <div className="space-y-2">
-                {targets.map((t) => {
-                  const checked = selectedTargetIds.includes(t.id);
+                {sortedTargets.map((t) => {
+                  const portable = isPortableTarget(t);
+                  const online = isTargetOnline(t, targetStatuses);
+                  const checked = online && selectedTargetIds.includes(t.id);
                   const wasLastUsed = lastUsedTargetIds.includes(t.id);
+                  const status = targetStatuses.find((s) => s.targetId === t.id);
+
                   return (
                     <div
                       key={t.id}
-                      onClick={() => onToggleTargetSelection(t.id)}
-                      className={`cursor-pointer p-3 rounded-xl border transition flex items-center justify-between gap-2 ${
-                        checked
-                          ? "bg-[#e89b3c]/12 border-[#e89b3c]/55"
-                          : "bg-[#0d1016] border-white/8 hover:border-white/20"
+                      onClick={() => {
+                        if (online) onToggleTargetSelection(t.id);
+                      }}
+                      className={`p-3 rounded-xl border transition flex items-center justify-between gap-2 ${
+                        !online
+                          ? "bg-[#0b0e14] border-white/5 opacity-50 cursor-not-allowed"
+                          : checked
+                          ? "cursor-pointer bg-[#e89b3c]/12 border-[#e89b3c]/55"
+                          : "cursor-pointer bg-[#0d1016] border-white/8 hover:border-white/20"
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -355,25 +389,41 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
                             <span className="text-xs font-medium text-white truncate">
                               {t.name}
                             </span>
-                            {wasLastUsed && (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            {portable && online && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/18 text-emerald-300 border border-emerald-500/35 flex items-center gap-0.5">
+                                <Sparkles className="w-2.5 h-2.5" />
+                                移动目标优先 · 已接入
+                              </span>
+                            )}
+                            {portable && !online && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-700/60 text-zinc-400 border border-white/10">
+                                未接入
+                              </span>
+                            )}
+                            {!portable && wasLastUsed && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
                                 上次使用
                               </span>
                             )}
                           </div>
                           <div className="text-[10px] text-zinc-400 truncate mt-0.5">
-                            {targetKindLabel(t.config)} · {targetAddressSummary(t.config)}
+                            {targetKindLabel(t.config)}
+                            {status && status.availableBytes > 0
+                              ? ` · 可用 ${formatBytes(status.availableBytes)}`
+                              : ""}{" "}
+                            · {targetAddressSummary(t.config)}
                           </div>
                         </div>
                       </div>
                       <button
                         type="button"
+                        disabled={!online}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onOpenFolder(t.id, t.lastDestSubpath);
+                          if (online) onOpenFolder(t.id, t.lastDestSubpath);
                         }}
                         title="一键打开目标文件夹"
-                        className="p-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-300 hover:text-amber-200 transition shrink-0"
+                        className="p-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-300 hover:text-amber-200 transition shrink-0 disabled:opacity-40"
                       >
                         <FolderOpen className="w-3.5 h-3.5" />
                       </button>
@@ -386,8 +436,8 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
 
           <div className="space-y-2 pt-3 border-t border-white/8">
             <button
-              onClick={() => onStartSync(card.id, selectedTargetIds)}
-              disabled={isRunning || selectedTargetIds.length === 0}
+              onClick={() => onStartSync(card.id, activeOnlineSelectedIds)}
+              disabled={isRunning || activeOnlineSelectedIds.length === 0}
               className="w-full py-3 rounded-xl bg-gradient-to-r from-[#d98223] to-[#f0a846] hover:from-[#e38e2d] hover:to-[#f7b557] text-[#111318] font-bold text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-amber-500/20 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {isRunning ? (

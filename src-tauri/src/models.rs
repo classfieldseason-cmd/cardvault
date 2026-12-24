@@ -179,10 +179,21 @@ impl Default for OrganizerRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TargetConfig {
-    /// Local directory or external SSD / already-mounted NAS share.
+    /// Local directory or external SSD / portable hard drive / already-mounted NAS share.
     Local {
         #[serde(rename = "basePath")]
         base_path: String,
+        /// Marks this target as a portable/removable storage drive (e.g. external SSD/HDD).
+        /// Excluded from SD card auto-backup popups, displayed directly as a storage target when connected,
+        /// and prioritized ahead of NAS/last-used targets when plugged in.
+        #[serde(rename = "isRemovableDrive", default)]
+        is_removable_drive: bool,
+        /// Mount root of the portable volume (e.g. "/Volumes/MySSD" or "E:\\").
+        #[serde(rename = "volumeMountRoot", default)]
+        volume_mount_root: Option<String>,
+        /// Volume label for resilient identification across re-plugs.
+        #[serde(rename = "volumeName", default)]
+        volume_name: Option<String>,
     },
     /// Third-party mounted cloud drive (CloudDrive2, Alist, Rclone, RaiDrive, OneDrive/iCloud).
     CloudMount {
@@ -477,6 +488,18 @@ pub struct MountedVolumeInfo {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub likely_cloud_or_nas: bool,
+}
+
+/// Live online/offline & space telemetry for a configured storage target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetRuntimeStatus {
+    pub target_id: String,
+    pub is_removable_drive: bool,
+    pub online: bool,
+    pub mount_root: Option<String>,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
 }
 
 fn default_true() -> bool {

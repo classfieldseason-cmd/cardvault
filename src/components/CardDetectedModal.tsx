@@ -8,12 +8,21 @@ import {
   Pause,
   Play,
   Plus,
+  Sparkles,
   X,
   Zap,
 } from "lucide-react";
-import type { CardVolume, StorageTarget } from "../types";
+import type {
+  CardVolume,
+  StorageTarget,
+  TargetRuntimeStatus,
+} from "../types";
 import {
   formatBytes,
+  isPortableTarget,
+  isTargetOnline,
+  resolveDefaultTargetSelection,
+  sortTargetsByPriority,
   targetAddressSummary,
   targetKindLabel,
 } from "../utils/format";
@@ -21,11 +30,13 @@ import {
 interface CardDetectedModalProps {
   card: CardVolume;
   targets: StorageTarget[];
+  targetStatuses: TargetRuntimeStatus[];
   lastUsedTargetIds: string[];
   autoStart: boolean;
   delaySecs: number;
   manualTrigger?: boolean;
   onStartSync: (cardId: string, targetIds: string[]) => Promise<void>;
+  onSetAsPortableTarget: (card: CardVolume) => void;
   onViewDetails: (cardId: string) => void;
   onGoToTargets: () => void;
   onClose: () => void;
@@ -34,33 +45,38 @@ interface CardDetectedModalProps {
 export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
   card,
   targets,
+  targetStatuses,
   lastUsedTargetIds,
   autoStart,
   delaySecs,
   manualTrigger = false,
   onStartSync,
+  onSetAsPortableTarget,
   onViewDetails,
   onGoToTargets,
   onClose,
 }) => {
-  // Default selection: lastUsedTargetIds (filtered to existing targets), else enabled targets.
-  const initialSelected = useMemo(() => {
-    const validLast = lastUsedTargetIds.filter((id) =>
-      targets.some((t) => t.id === id)
-    );
-    if (validLast.length > 0) return validLast;
-    const enabled = targets.filter((t) => t.enabled).map((t) => t.id);
-    if (enabled.length > 0) return enabled;
-    return targets.length > 0 ? [targets[0].id] : [];
-  }, [lastUsedTargetIds, targets]);
+  const sortedTargets = useMemo(
+    () => sortTargetsByPriority(targets, targetStatuses),
+    [targets, targetStatuses]
+  );
 
-  const [selectedIds, setSelectedIds] = useState<string[]>(initialSelected);
+  // Priority rule: Online portable storage target FIRST -> else lastUsedTargetIds -> else enabled online targets.
+  const defaultResolution = useMemo(
+    () =>
+      resolveDefaultTargetSelection(targets, targetStatuses, lastUsedTargetIds),
+    [targets, targetStatuses, lastUsedTargetIds]
+  );
+
+  const [selectedIds, setSelectedIds] = useState<string[]>(
+    defaultResolution.ids
+  );
   const [secondsLeft, setSecondsLeft] = useState<number>(
     Math.max(1, delaySecs || 10)
   );
   const showCountdownSection = !manualTrigger && autoStart;
   const [countdownActive, setCountdownActive] = useState<boolean>(
-    showCountdownSection && initialSelected.length > 0
+    showCountdownSection && defaultResolution.ids.length > 0
   );
   const triggeredRef = useRef(false);
 
@@ -87,11 +103,12 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
     return () => window.clearInterval(timer);
   }, [countdownActive, selectedIds.length, card.id, onStartSync]);
 
-  const toggleTarget = (id: string) => {
+  const toggleTarget = (target: StorageTarget) => {
+    if (!isTargetOnline(target, targetStatuses)) return;
     setSelectedIds((prev) => {
-      const next = prev.includes(id)
-        ? prev.filter((x) => x !== id)
-        : [...prev, id];
+      const next = prev.includes(target.id)
+        ? prev.filter((x) => x !== target.id)
+        : [...prev, target.id];
       if (next.length === 0) {
         setCountdownActive(false);
       }
@@ -106,8 +123,15 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
     void onStartSync(card.id, selectedIds);
   };
 
+  const handleConvertToPortableTarget = () => {
+    setCountdownActive(false);
+    onSetAsPortableTarget(card);
+  };
+
   const totalDelay = Math.max(1, delaySecs || 10);
-  const progressPct = Math.round(((totalDelay - secondsLeft) / totalDelay) * 100);
+  const progressPct = Math.round(
+    ((totalDelay - secondsLeft) / totalDelay) * 100
+  );
   const usedBytes = Math.max(0, card.totalBytes - card.availableBytes);
 
   return (
@@ -132,7 +156,9 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-base font-semibold text-white">
-                  {manualTrigger ? "快速同步 · 选择目标存储" : "检测到新插入的相机 SD 卡"}
+                  {manualTrigger
+                    ? "快速同步 · 选择目标存储"
+                    : "检测到新插入的存储设备 / SD 卡"}
                 </h2>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
                   {card.cameraBrand}
@@ -156,6 +182,23 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
 
         {/* Body */}
         <div className="p-5 space-y-4">
+          {/* Quick Convert Banner for Removable Drives (so users plugging in a portable HDD know immediately what to click!) */}
+          {card.isRemovable && !card.isManual && !manualTrigger && (
+            <div className="rounded-xl bg-sky-500/8 border border-sky-500/25 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-[11px] text-sky-100/90 leading-relaxed">
+                这是你的<strong>移动硬盘</strong>而不是相机卡？点击右侧设为「移动存储目标」，将不处理盘内文件，下次插入自动作为优先备份目标。
+              </div>
+              <button
+                type="button"
+                onClick={handleConvertToPortableTarget}
+                className="self-start sm:self-auto px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-100 border border-sky-400/40 text-xs font-medium flex items-center gap-1.5 shrink-0 transition"
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                设为移动存储目标
+              </button>
+            </div>
+          )}
+
           {/* Countdown status banner (only shown for automatic SD card insert trigger) */}
           {showCountdownSection && targets.length > 0 && (
             <div
@@ -183,7 +226,9 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
                         {secondsLeft} 秒后自动开始增量备份与整理
                       </div>
                       <div className="text-[11px] text-amber-200/75 mt-0.5">
-                        将同步至下方勾选的 {selectedIds.length} 个目标，可随时增减目标或暂停倒计时
+                        {defaultResolution.reason === "portable_priority"
+                          ? "检测到已接入移动存储目标，已按优先级默认选中（可增减目标）"
+                          : `将同步至下方勾选的 ${selectedIds.length} 个目标，可随时增减目标或暂停`}
                       </div>
                     </>
                   ) : (
@@ -237,7 +282,7 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
               <div className="rounded-xl bg-[#0e1118] border border-dashed border-white/15 p-6 text-center space-y-2">
                 <Camera className="w-7 h-7 text-zinc-600 mx-auto" />
                 <div className="text-xs text-zinc-300">
-                  您尚未添加任何备份存储目标（NAS SMB / FTP / WebDAV / 网盘挂载）
+                  您尚未添加任何备份存储目标（NAS SMB / FTP / WebDAV / 移动硬盘 / 网盘挂载）
                 </div>
                 <button
                   type="button"
@@ -253,16 +298,25 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
               </div>
             ) : (
               <div className="max-h-60 overflow-y-auto space-y-2 pr-0.5">
-                {targets.map((target) => {
+                {sortedTargets.map((target) => {
+                  const portable = isPortableTarget(target);
+                  const online = isTargetOnline(target, targetStatuses);
                   const checked = selectedIds.includes(target.id);
                   const wasLastUsed = lastUsedTargetIds.includes(target.id);
+                  const status = targetStatuses.find(
+                    (s) => s.targetId === target.id
+                  );
+
                   return (
                     <button
                       key={target.id}
                       type="button"
-                      onClick={() => toggleTarget(target.id)}
+                      disabled={!online}
+                      onClick={() => toggleTarget(target)}
                       className={`w-full p-3 rounded-xl border text-left transition flex items-center justify-between gap-3 ${
-                        checked
+                        !online
+                          ? "bg-[#0b0e14] border-white/5 opacity-50 cursor-not-allowed"
+                          : checked
                           ? "bg-[#e89b3c]/12 border-[#e89b3c]/55"
                           : "bg-[#0e1118] border-white/8 hover:border-white/20"
                       }`}
@@ -270,26 +324,43 @@ export const CardDetectedModal: React.FC<CardDetectedModalProps> = ({
                       <div className="flex items-center gap-3 min-w-0">
                         <div
                           className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
-                            checked
+                            checked && online
                               ? "bg-[#e89b3c] border-[#e89b3c] text-[#111318]"
                               : "bg-transparent border-white/25"
                           }`}
                         >
-                          {checked && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                          {checked && online && (
+                            <Check className="w-3.5 h-3.5 stroke-[3]" />
+                          )}
                         </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-xs font-semibold text-white truncate">
                               {target.name}
                             </span>
-                            {wasLastUsed && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            {portable && online && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/18 text-emerald-300 border border-emerald-500/35 flex items-center gap-0.5">
+                                <Sparkles className="w-2.5 h-2.5" />
+                                移动目标优先 · 已接入
+                              </span>
+                            )}
+                            {portable && !online && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-700/60 text-zinc-400 border border-white/10">
+                                未接入
+                              </span>
+                            )}
+                            {!portable && wasLastUsed && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
                                 上次使用
                               </span>
                             )}
                           </div>
                           <div className="text-[11px] text-zinc-400 truncate mt-0.5">
-                            {targetKindLabel(target.config)} ·{" "}
+                            {targetKindLabel(target.config)}
+                            {status && status.availableBytes > 0
+                              ? ` · 可用 ${formatBytes(status.availableBytes)}`
+                              : ""}{" "}
+                            ·{" "}
                             <span className="font-mono-num text-zinc-500">
                               {targetAddressSummary(target.config)}
                             </span>

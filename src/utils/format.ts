@@ -1,4 +1,10 @@
-import type { MediaKind, SyncStage, TargetConfig } from "../types";
+import type {
+  MediaKind,
+  StorageTarget,
+  SyncStage,
+  TargetConfig,
+  TargetRuntimeStatus,
+} from "../types";
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -69,8 +75,81 @@ export function targetKindLabel(cfg: TargetConfig): string {
     case "web_dav":
       return "WebDAV / 网盘网关";
     case "local":
-      return "本地 / 外置硬盘";
+      return cfg.isRemovableDrive ? "移动硬盘 · 优先目标" : "本地 / 外置硬盘";
   }
+}
+
+export function isPortableTarget(target: StorageTarget): boolean {
+  return target.config.kind === "local" && Boolean(target.config.isRemovableDrive);
+}
+
+export function isTargetOnline(
+  target: StorageTarget,
+  statuses: TargetRuntimeStatus[]
+): boolean {
+  const st = statuses.find((s) => s.targetId === target.id);
+  if (st) return st.online;
+  return true;
+}
+
+/**
+ * Priority target selection rule:
+ * 1. If any enabled portable storage target is currently connected (online), prioritize it first;
+ * 2. Otherwise, use lastUsedTargetIds that are currently online (e.g. NAS);
+ * 3. Otherwise, fall back to any remaining enabled online target.
+ */
+export function resolveDefaultTargetSelection(
+  targets: StorageTarget[],
+  statuses: TargetRuntimeStatus[],
+  lastUsedTargetIds: string[]
+): { ids: string[]; reason: "portable_priority" | "last_used" | "default" | "none" } {
+  const onlinePortables = targets.filter(
+    (t) => t.enabled && isPortableTarget(t) && isTargetOnline(t, statuses)
+  );
+  if (onlinePortables.length > 0) {
+    return {
+      ids: onlinePortables.map((t) => t.id),
+      reason: "portable_priority",
+    };
+  }
+
+  const validLastUsed = lastUsedTargetIds.filter((id) => {
+    const t = targets.find((x) => x.id === id);
+    return t != null && isTargetOnline(t, statuses);
+  });
+  if (validLastUsed.length > 0) {
+    return { ids: validLastUsed, reason: "last_used" };
+  }
+
+  const enabledOnline = targets.filter(
+    (t) => t.enabled && isTargetOnline(t, statuses)
+  );
+  if (enabledOnline.length > 0) {
+    return { ids: enabledOnline.map((t) => t.id), reason: "default" };
+  }
+
+  return { ids: [], reason: "none" };
+}
+
+/** Sort targets for display: online portable drives first, then online NAS/other, then offline portable drives last. */
+export function sortTargetsByPriority(
+  targets: StorageTarget[],
+  statuses: TargetRuntimeStatus[]
+): StorageTarget[] {
+  return [...targets].sort((a, b) => {
+    const aPortable = isPortableTarget(a);
+    const bPortable = isPortableTarget(b);
+    const aOnline = isTargetOnline(a, statuses);
+    const bOnline = isTargetOnline(b, statuses);
+
+    const score = (portable: boolean, online: boolean) => {
+      if (portable && online) return 0; // Highest priority: connected portable drive
+      if (!portable && online) return 1; // Regular online targets (NAS/FTP/WebDAV/Local)
+      return 2; // Offline portable drive / unmounted cloud
+    };
+
+    return score(aPortable, aOnline) - score(bPortable, bOnline);
+  });
 }
 
 export function targetAddressSummary(cfg: TargetConfig): string {

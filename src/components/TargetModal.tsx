@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type {
+  CardVolume,
   ConnectionTestResult,
   MountedVolumeInfo,
   RemoteBrowseResult,
@@ -34,6 +35,7 @@ import { formatBytes } from "../utils/format";
 
 interface TargetModalProps {
   initial?: StorageTarget | null;
+  presetPortableCard?: CardVolume | null;
   isMobile: boolean;
   onClose: () => void;
   onSaved: (target: StorageTarget) => void;
@@ -222,6 +224,9 @@ function defaultConfigFor(kind: KindOption): TargetConfig {
       return {
         kind: "local",
         basePath: "",
+        isRemovableDrive: false,
+        volumeMountRoot: null,
+        volumeName: null,
       };
   }
 }
@@ -303,6 +308,10 @@ function suggestDisplayName(cfg: TargetConfig): string {
     }
     case "local": {
       const leaf = cfg.basePath.split(/[\\/]/).filter(Boolean).pop();
+      if (cfg.isRemovableDrive) {
+        const vol = cfg.volumeName || leaf || "移动硬盘";
+        return leaf && leaf !== vol ? `移动硬盘 · ${vol}/${leaf}` : `移动硬盘 · ${vol}`;
+      }
       return leaf ? `本地目录 · ${leaf}` : "本地 / 外置硬盘备份";
     }
   }
@@ -310,17 +319,29 @@ function suggestDisplayName(cfg: TargetConfig): string {
 
 export const TargetModal: React.FC<TargetModalProps> = ({
   initial,
+  presetPortableCard,
   isMobile,
   onClose,
   onSaved,
 }) => {
+  const initialConfig: TargetConfig = presetPortableCard
+    ? {
+        kind: "local",
+        basePath: presetPortableCard.mountPath,
+        isRemovableDrive: true,
+        volumeMountRoot: presetPortableCard.mountPath,
+        volumeName: presetPortableCard.name,
+      }
+    : initial?.config ?? defaultConfigFor("smb");
+
   const [step, setStep] = useState<1 | 2>(1);
-  const [name, setName] = useState(initial?.name ?? "");
+  const [name, setName] = useState(
+    initial?.name ??
+      (presetPortableCard ? `移动硬盘 · ${presetPortableCard.name}` : "")
+  );
   const [nameTouched, setNameTouched] = useState(Boolean(initial?.name));
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
-  const [config, setConfig] = useState<TargetConfig>(
-    initial?.config ?? defaultConfigFor("smb")
-  );
+  const [config, setConfig] = useState<TargetConfig>(initialConfig);
 
   // Detected local/cloud mounted volumes for Step 1 quick-pick
   const [mountedVolumes, setMountedVolumes] = useState<MountedVolumeInfo[]>([]);
@@ -346,6 +367,21 @@ export const TargetModal: React.FC<TargetModalProps> = ({
       .then(setMountedVolumes)
       .catch(() => {});
   }, []);
+
+  // When opened via "设为移动存储目标" on a detected drive, jump right into browsing that drive!
+  useEffect(() => {
+    if (presetPortableCard) {
+      const presetCfg: TargetConfig = {
+        kind: "local",
+        basePath: presetPortableCard.mountPath,
+        isRemovableDrive: true,
+        volumeMountRoot: presetPortableCard.mountPath,
+        volumeName: presetPortableCard.name,
+      };
+      void loadRemotePath("", presetCfg, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetPortableCard]);
 
   const buildTargetPayload = (overrideCfg?: TargetConfig): StorageTarget => {
     const activeCfg = overrideCfg ?? config;
@@ -481,7 +517,7 @@ export const TargetModal: React.FC<TargetModalProps> = ({
     if (config.kind === "local") {
       const base = config.basePath.replace(/\/+$/, "");
       const nextLocal = `${base}/${folderPath.split("/").pop()}`;
-      const nextCfg: TargetConfig = { kind: "local", basePath: nextLocal };
+      const nextCfg: TargetConfig = { ...config, basePath: nextLocal };
       setConfig(nextCfg);
       if (!nameTouched) setName(suggestDisplayName(nextCfg));
       await loadRemotePath("", nextCfg, false);
@@ -493,10 +529,13 @@ export const TargetModal: React.FC<TargetModalProps> = ({
   const handleGoUp = async () => {
     if (config.kind === "local") {
       const normalized = config.basePath.replace(/\/+$/, "");
+      // Don't navigate above the portable drive's own mount root if set
+      const minRoot = config.volumeMountRoot?.replace(/\/+$/, "");
+      if (minRoot && normalized === minRoot) return;
       const idx = normalized.lastIndexOf("/");
       if (idx > 0) {
         const parentAbs = normalized.slice(0, idx);
-        const nextCfg: TargetConfig = { kind: "local", basePath: parentAbs };
+        const nextCfg: TargetConfig = { ...config, basePath: parentAbs };
         setConfig(nextCfg);
         if (!nameTouched) setName(suggestDisplayName(nextCfg));
         await loadRemotePath("", nextCfg, false);
@@ -523,7 +562,7 @@ export const TargetModal: React.FC<TargetModalProps> = ({
       if (config.kind === "local") {
         const base = config.basePath.replace(/\/+$/, "");
         const nextCfg: TargetConfig = {
-          kind: "local",
+          ...config,
           basePath: `${base}/${folderName}`,
         };
         setConfig(nextCfg);
@@ -1169,7 +1208,13 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                             key={vol.path}
                             type="button"
                             onClick={() =>
-                              setConfig({ kind: "local", basePath: vol.path })
+                              setConfig({
+                                kind: "local",
+                                basePath: vol.path,
+                                isRemovableDrive: !vol.likelyCloudOrNas,
+                                volumeMountRoot: vol.path,
+                                volumeName: vol.name,
+                              })
                             }
                             className={`p-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 ${
                               config.basePath === vol.path
@@ -1204,7 +1249,7 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                       <input
                         value={config.basePath}
                         onChange={(e) =>
-                          setConfig({ kind: "local", basePath: e.target.value })
+                          setConfig({ ...config, basePath: e.target.value })
                         }
                         placeholder="点击右侧按钮选择本机或移动硬盘目录"
                         className="flex-1 px-3 py-2.5 rounded-lg bg-[#0b0e14] border border-white/12 text-sm text-white focus:outline-none focus:border-[#e89b3c]"
@@ -1213,9 +1258,18 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            handleBrowseNative((p) =>
-                              setConfig({ kind: "local", basePath: p })
-                            )
+                            handleBrowseNative((p) => {
+                              const isExternal =
+                                p.startsWith("/Volumes/") ||
+                                (/^[A-Za-z]:\\/.test(p) && !p.toUpperCase().startsWith("C:\\"));
+                              setConfig({
+                                ...config,
+                                basePath: p,
+                                isRemovableDrive: isExternal
+                                  ? true
+                                  : config.isRemovableDrive,
+                              });
+                            })
                           }
                           className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/16 text-xs text-white flex items-center gap-1.5 shrink-0"
                         >
@@ -1225,6 +1279,28 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                       )}
                     </div>
                   </div>
+
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#161c26] border border-white/8 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.isRemovableDrive)}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          isRemovableDrive: e.target.checked,
+                        })
+                      }
+                      className="accent-[#e89b3c] mt-0.5"
+                    />
+                    <div className="text-xs">
+                      <div className="text-zinc-200 font-medium">
+                        标记为「移动硬盘存储目标」（推荐外置 SSD / 移动硬盘开启）
+                      </div>
+                      <p className="text-[11px] text-zinc-400 mt-0.5">
+                        开启后：① 下次插入直接作为存储目标显示，绝不触发 SD 卡备份弹窗；② 接入时优先作为默认同步目标；③ 随时可在「存储目标」页取消恢复为普通设备。
+                      </p>
+                    </div>
+                  </label>
                 </div>
               )}
 
@@ -1518,6 +1594,33 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                   <span className="text-xs text-zinc-200">启用自动同步</span>
                 </label>
               </div>
+
+              {/* Extra options for Portable Local Drive on Step 2 */}
+              {config.kind === "local" && (
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#10141c] border border-emerald-500/25 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(config.isRemovableDrive)}
+                    onChange={(e) => {
+                      const nextCfg: TargetConfig = {
+                        ...config,
+                        isRemovableDrive: e.target.checked,
+                      };
+                      setConfig(nextCfg);
+                      if (!nameTouched) setName(suggestDisplayName(nextCfg));
+                    }}
+                    className="accent-[#e89b3c] mt-0.5"
+                  />
+                  <div className="text-xs">
+                    <div className="text-emerald-200 font-medium">
+                      作为「移动硬盘存储目标」记住此设备（同步优先 · 不触发 SD 卡弹窗）
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      下次插入该移动硬盘时直接显示为在线存储目标；插卡同步时优先选中它，未插入时自动回退到上次使用的 NAS。
+                    </p>
+                  </div>
+                </label>
+              )}
 
               {/* Extra options for CloudMount */}
               {config.kind === "cloud_mount" && (

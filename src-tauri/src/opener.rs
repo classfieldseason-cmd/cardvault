@@ -14,7 +14,7 @@ pub fn open_target_destination(
         .or_else(|| target.last_dest_subpath.clone());
 
     match &target.config {
-        TargetConfig::Local { base_path } => {
+        TargetConfig::Local { base_path, .. } => {
             let mut full = PathBuf::from(base_path.trim());
             if let Some(s) = &sub {
                 let candidate = full.join(s);
