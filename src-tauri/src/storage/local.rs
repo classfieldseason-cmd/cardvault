@@ -203,12 +203,22 @@ impl StorageBackend for LocalBackend {
                     details: Some(health_msg),
                 })
             }
-            Err(err) => Ok(ConnectionTestResult {
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("目录无写入权限：{}", err),
-                details: Some(self.effective_root.display().to_string()),
-            }),
+            Err(err) => {
+                let err_str = err.to_string();
+                let friendly = if err_str.to_lowercase().contains("read-only")
+                    || err.raw_os_error() == Some(30)
+                {
+                    "目录为只读文件系统（无法写入）。如果是 Windows NTFS 格式移动硬盘插在 macOS 上，系统默认只读；请备份数据后用「磁盘工具」转为 exFAT，或安装 NTFS 写入驱动（如 Paragon / Tuxera / Mounty）。".to_string()
+                } else {
+                    format!("目录无写入权限：{}", err)
+                };
+                Ok(ConnectionTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: friendly,
+                    details: Some(self.effective_root.display().to_string()),
+                })
+            }
         }
     }
 

@@ -488,6 +488,24 @@ pub struct MountedVolumeInfo {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub likely_cloud_or_nas: bool,
+    #[serde(default)]
+    pub is_read_only: bool,
+}
+
+/// An attached physical external hard drive / SSD that is neither a camera SD card
+/// nor yet registered as a storage target (e.g. a newly plugged-in Samsung T7 SSD).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalDriveInfo {
+    pub id: String,
+    pub name: String,
+    pub mount_path: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub is_read_only: bool,
+    pub read_only_reason: Option<String>,
+    pub likely_cloud_or_nas: bool,
 }
 
 /// Live online/offline & space telemetry for a configured storage target.
@@ -500,6 +518,8 @@ pub struct TargetRuntimeStatus {
     pub mount_root: Option<String>,
     pub total_bytes: u64,
     pub available_bytes: u64,
+    #[serde(default)]
+    pub is_read_only: bool,
 }
 
 fn default_true() -> bool {

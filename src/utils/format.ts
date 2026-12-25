@@ -88,7 +88,7 @@ export function isTargetOnline(
   statuses: TargetRuntimeStatus[]
 ): boolean {
   const st = statuses.find((s) => s.targetId === target.id);
-  if (st) return st.online;
+  if (st) return st.online && !st.isReadOnly;
   return true;
 }
 

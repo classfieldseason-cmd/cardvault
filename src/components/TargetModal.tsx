@@ -24,7 +24,6 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type {
-  CardVolume,
   ConnectionTestResult,
   MountedVolumeInfo,
   RemoteBrowseResult,
@@ -33,9 +32,14 @@ import type {
 } from "../types";
 import { formatBytes } from "../utils/format";
 
+export interface PortableDrivePreset {
+  name: string;
+  mountPath: string;
+}
+
 interface TargetModalProps {
   initial?: StorageTarget | null;
-  presetPortableCard?: CardVolume | null;
+  presetPortableCard?: PortableDrivePreset | null;
   isMobile: boolean;
   onClose: () => void;
   onSaved: (target: StorageTarget) => void;
@@ -1223,8 +1227,15 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                             }`}
                           >
                             <div className="min-w-0">
-                              <div className="text-xs font-medium text-white truncate">
-                                {vol.name}
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-medium text-white truncate">
+                                  {vol.name}
+                                </span>
+                                {vol.isReadOnly && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
+                                    只读
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[10px] text-zinc-500 font-mono-num truncate">
                                 {vol.path}
@@ -1238,6 +1249,23 @@ export const TargetModal: React.FC<TargetModalProps> = ({
                           </button>
                         ))}
                       </div>
+                    </div>
+                  )}
+
+                  {mountedVolumes.some(
+                    (v) =>
+                      v.isReadOnly &&
+                      (config.basePath === v.path ||
+                        config.basePath.startsWith(`${v.path}/`))
+                  ) && (
+                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 p-3 text-xs text-amber-200 space-y-1">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                        该硬盘当前为只读状态（常见于 Windows NTFS 盘插在 macOS 上）
+                      </div>
+                      <p className="text-[11px] text-amber-200/85 leading-relaxed">
+                        macOS 原生无法往 NTFS 分区写入备份照片。建议备份资料后用「磁盘工具」格式化为 <strong>exFAT</strong>（Mac/Windows 通用），或安装 NTFS 写入驱动（如 Paragon / Tuxera / Mounty）。
+                      </p>
                     </div>
                   )}
 

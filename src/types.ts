@@ -274,6 +274,19 @@ export interface MountedVolumeInfo {
   totalBytes: number;
   availableBytes: number;
   likelyCloudOrNas: boolean;
+  isReadOnly?: boolean;
+}
+
+export interface ExternalDriveInfo {
+  id: string;
+  name: string;
+  mountPath: string;
+  fileSystem: string;
+  totalBytes: number;
+  availableBytes: number;
+  isReadOnly: boolean;
+  readOnlyReason: string | null;
+  likelyCloudOrNas: boolean;
 }
 
 export interface TargetRuntimeStatus {
@@ -283,6 +296,7 @@ export interface TargetRuntimeStatus {
   mountRoot: string | null;
   totalBytes: number;
   availableBytes: number;
+  isReadOnly?: boolean;
 }
 
 export interface PortableTargetConnectedPayload {

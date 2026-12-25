@@ -7,6 +7,7 @@ import type {
   CardScanResult,
   CardVolume,
   ConnectionTestResult,
+  ExternalDriveInfo,
   FileTransferEvent,
   MountedVolumeInfo,
   OpenTargetResult,
@@ -93,6 +94,21 @@ export const api = {
   async listTargetStatuses(): Promise<TargetRuntimeStatus[]> {
     if (!isTauriRuntime()) return [];
     return invoke<TargetRuntimeStatus[]>("list_target_statuses");
+  },
+
+  async listExternalDrives(): Promise<ExternalDriveInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<ExternalDriveInfo[]>("list_external_drives");
+  },
+
+  async ejectExternalDrive(
+    mountPath: string,
+    driveName: string
+  ): Promise<ExternalDriveInfo[]> {
+    return invoke<ExternalDriveInfo[]>("eject_external_drive", {
+      mountPath,
+      driveName,
+    });
   },
 
   async ejectTargetDrive(targetId: string): Promise<TargetRuntimeStatus[]> {
@@ -212,6 +228,16 @@ export const api = {
     return invoke<boolean>("open_local_network_settings");
   },
 
+  async openDiskUtility(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("open_disk_utility");
+  },
+
+  async openLocalPath(path: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("open_local_path", { path });
+  },
+
   async pickFolderDialog(title: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     const selected = await openDialog({
@@ -271,6 +297,26 @@ export const api = {
     if (!isTauriRuntime()) return () => {};
     return listen<PortableTargetConnectedPayload>(
       "cardvault:portable-target-connected",
+      (e) => cb(e.payload)
+    );
+  },
+
+  async onExternalDrivesChanged(
+    cb: (drives: ExternalDriveInfo[]) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<ExternalDriveInfo[]>(
+      "cardvault:external-drives-changed",
+      (e) => cb(e.payload)
+    );
+  },
+
+  async onExternalDriveConnected(
+    cb: (drive: ExternalDriveInfo) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<ExternalDriveInfo>(
+      "cardvault:external-drive-connected",
       (e) => cb(e.payload)
     );
   },

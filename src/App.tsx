@@ -17,13 +17,14 @@ import { HistoryView } from "./components/HistoryView";
 import { HomeView } from "./components/HomeView";
 import { RulesView } from "./components/RulesView";
 import { SyncSummaryModal } from "./components/SyncSummaryModal";
-import { TargetModal } from "./components/TargetModal";
+import { TargetModal, type PortableDrivePreset } from "./components/TargetModal";
 import { TargetsView } from "./components/TargetsView";
 import type {
   AppConfig,
   CardInsertedPayload,
   CardScanResult,
   CardVolume,
+  ExternalDriveInfo,
   FileTransferEvent,
   PlatformInfo,
   StorageTarget,
@@ -48,6 +49,7 @@ export function App() {
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [cards, setCards] = useState<CardVolume[]>([]);
+  const [externalDrives, setExternalDrives] = useState<ExternalDriveInfo[]>([]);
   const [targetStatuses, setTargetStatuses] = useState<TargetRuntimeStatus[]>([]);
   const [scanResult, setScanResult] = useState<CardScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -65,11 +67,11 @@ export function App() {
   const [summaryRecord, setSummaryRecord] = useState<SyncHistoryRecord | null>(
     null
   );
-  const [portableSetupCard, setPortableSetupCard] = useState<CardVolume | null>(
-    null
-  );
+  const [portableSetupCard, setPortableSetupCard] =
+    useState<PortableDrivePreset | null>(null);
   const [ejectingCardId, setEjectingCardId] = useState<string | null>(null);
   const [ejectingTargetId, setEjectingTargetId] = useState<string | null>(null);
+  const [ejectingDrivePath, setEjectingDrivePath] = useState<string | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -101,8 +103,12 @@ export function App() {
   }, []);
 
   const refreshCards = useCallback(async () => {
-    const list = await api.listCards();
+    const [list, drives] = await Promise.all([
+      api.listCards(),
+      api.listExternalDrives(),
+    ]);
     setCards(list);
+    setExternalDrives(drives);
     setDetailCardId((prev) =>
       prev && list.some((c) => c.id === prev) ? prev : null
     );
@@ -174,7 +180,23 @@ export function App() {
           "success"
         );
       });
-      unlisteners = [u1, u2, u3, u4, u5, u6, u7];
+      const u8 = await api.onExternalDrivesChanged((drives) => {
+        setExternalDrives(drives);
+      });
+      const u9 = await api.onExternalDriveConnected((drive) => {
+        if (drive.isReadOnly) {
+          showToast(
+            `检测到外置硬盘「${drive.name}」（${drive.fileSystem} 只读）：macOS 无法写入，请在首页查看转换指引`,
+            "error"
+          );
+        } else {
+          showToast(
+            `检测到外置硬盘「${drive.name}」：可在首页一键设为「移动存储目标（同步优先）」`,
+            "info"
+          );
+        }
+      });
+      unlisteners = [u1, u2, u3, u4, u5, u6, u7, u8, u9];
     })();
 
     return () => {
@@ -278,7 +300,54 @@ export function App() {
   const handleSetAsPortableTarget = (card: CardVolume) => {
     setInsertedPrompt(null);
     setDetailCardId(null);
-    setPortableSetupCard(card);
+    setPortableSetupCard({ name: card.name, mountPath: card.mountPath });
+  };
+
+  const handleSetExternalDriveAsTarget = (drive: ExternalDriveInfo) => {
+    setInsertedPrompt(null);
+    setDetailCardId(null);
+    setPortableSetupCard({ name: drive.name, mountPath: drive.mountPath });
+  };
+
+  const handleAddExternalDriveAsSource = async (drive: ExternalDriveInfo) => {
+    try {
+      const updated = await api.addCustomSource(drive.mountPath, drive.name);
+      setCards(updated);
+      const drives = await api.listExternalDrives();
+      setExternalDrives(drives);
+      showToast(`已将「${drive.name}」添加为可读取的源设备`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleEjectExternalDrive = async (drive: ExternalDriveInfo) => {
+    setEjectingDrivePath(drive.mountPath);
+    try {
+      const updated = await api.ejectExternalDrive(drive.mountPath, drive.name);
+      setExternalDrives(updated);
+      showToast(`已安全推出「${drive.name}」，现在可以放心拔出硬盘`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setEjectingDrivePath(null);
+    }
+  };
+
+  const handleOpenDiskUtility = async () => {
+    try {
+      await api.openDiskUtility();
+    } catch (e) {
+      showToast(`打开磁盘工具失败：${String(e)}`, "error");
+    }
+  };
+
+  const handleOpenLocalPath = async (path: string) => {
+    try {
+      await api.openLocalPath(path);
+    } catch (e) {
+      showToast(`打开文件夹失败：${String(e)}`, "error");
+    }
   };
 
   const handleEjectTargetDrive = async (target: StorageTarget) => {
@@ -607,6 +676,7 @@ export function App() {
           ) : tab === "home" ? (
             <HomeView
               cards={cards}
+              externalDrives={externalDrives}
               targets={config.targets}
               targetStatuses={targetStatuses}
               history={history}
@@ -616,6 +686,7 @@ export function App() {
               isMobile={isMobile}
               ejectingCardId={ejectingCardId}
               ejectingTargetId={ejectingTargetId}
+              ejectingDrivePath={ejectingDrivePath}
               onOpenCardDetail={(id) => {
                 setSelectedTargetIds(
                   resolveDefaultTargetSelection(
@@ -635,8 +706,13 @@ export function App() {
                 })
               }
               onSetAsPortableTarget={handleSetAsPortableTarget}
+              onSetExternalDriveAsTarget={handleSetExternalDriveAsTarget}
+              onAddExternalDriveAsSource={handleAddExternalDriveAsSource}
               onEjectCard={handleEjectCard}
               onEjectTargetDrive={handleEjectTargetDrive}
+              onEjectExternalDrive={handleEjectExternalDrive}
+              onOpenDiskUtility={handleOpenDiskUtility}
+              onOpenLocalPath={handleOpenLocalPath}
               onRefreshCards={refreshAllState}
               onAddManualFolder={handleAddManualFolder}
               onRemoveManualSource={handleRemoveManualSource}

@@ -26,6 +26,8 @@ pub const EVT_CARDS_CHANGED: &str = "cardvault:cards-changed";
 pub const EVT_CARD_INSERTED: &str = "cardvault:card-inserted";
 pub const EVT_TARGET_STATUSES_CHANGED: &str = "cardvault:target-statuses-changed";
 pub const EVT_PORTABLE_TARGET_CONNECTED: &str = "cardvault:portable-target-connected";
+pub const EVT_EXTERNAL_DRIVES_CHANGED: &str = "cardvault:external-drives-changed";
+pub const EVT_EXTERNAL_DRIVE_CONNECTED: &str = "cardvault:external-drive-connected";
 
 fn is_portable_drive_target(t: &StorageTarget) -> bool {
     matches!(
@@ -50,7 +52,7 @@ pub fn resolve_priority_targets(
         statuses
             .iter()
             .find(|s| s.target_id == id)
-            .map(|s| s.online)
+            .map(|s| s.online && !s.is_read_only)
             .unwrap_or(true)
     };
 

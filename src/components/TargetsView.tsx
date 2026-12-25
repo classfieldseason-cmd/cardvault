@@ -208,7 +208,12 @@ export const TargetsView: React.FC<TargetsViewProps> = ({
                             已接入 · 同步优先
                           </span>
                         )}
-                        {portable && !online && (
+                        {portable && status?.online && status?.isReadOnly && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            已接入但只读（无法写入）
+                          </span>
+                        )}
+                        {portable && !status?.online && (
                           <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-700/60 text-zinc-400 border border-white/10">
                             未接入
                           </span>

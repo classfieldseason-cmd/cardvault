@@ -1,12 +1,15 @@
 use crate::detector::{
-    compute_target_statuses, current_platform_name, detect_cards, infer_volume_mount_root,
+    compute_target_statuses, current_platform_name, detect_cards,
+    detect_unassigned_external_drives, infer_volume_mount_root, query_macos_mounts,
 };
-use crate::engine::{run_sync_job, EVT_CARDS_CHANGED, EVT_TARGET_STATUSES_CHANGED};
+use crate::engine::{
+    run_sync_job, EVT_CARDS_CHANGED, EVT_EXTERNAL_DRIVES_CHANGED, EVT_TARGET_STATUSES_CHANGED,
+};
 use crate::models::{
     AppConfig, CardScanResult, CardVolume, ConnectionTestResult, CustomSourceEntry,
-    MountedVolumeInfo, OpenTargetResult, OrganizerPreviewItem, OrganizerRule, PlatformInfo,
-    RemoteBrowseResult, StorageTarget, SyncHistoryRecord, SyncProgress, TargetConfig,
-    TargetRuntimeStatus,
+    ExternalDriveInfo, MountedVolumeInfo, OpenTargetResult, OrganizerPreviewItem, OrganizerRule,
+    PlatformInfo, RemoteBrowseResult, StorageTarget, SyncHistoryRecord, SyncProgress,
+    TargetConfig, TargetRuntimeStatus,
 };
 use crate::opener::open_target_destination;
 use crate::organizer::preview_organizer_rule;
@@ -82,6 +85,48 @@ pub async fn list_target_statuses(
     tokio::task::spawn_blocking(move || compute_target_statuses(&targets))
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_external_drives(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<Vec<ExternalDriveInfo>> {
+    let (detect_all, custom_sources, targets) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.detect_all_removable,
+            cfg.custom_sources.clone(),
+            cfg.targets.clone(),
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        let cards = detect_cards(detect_all, &custom_sources, &targets);
+        detect_unassigned_external_drives(&cards, &targets)
+    })
+    .await
+    .map_err(err_str)
+}
+
+/// Safely eject an unassigned external hard drive / SSD.
+#[tauri::command]
+pub async fn eject_external_drive(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mount_path: String,
+    drive_name: String,
+) -> CmdResult<Vec<ExternalDriveInfo>> {
+    if state.is_sync_running().await {
+        return Err("当前有同步任务正在运行，请等待完成或先停止任务后再推出硬盘".to_string());
+    }
+    let mp = mount_path.clone();
+    let name = drive_name.clone();
+    tokio::task::spawn_blocking(move || eject_volume_native(&mp, &name))
+        .await
+        .map_err(err_str)??;
+
+    let updated = list_external_drives(state).await?;
+    let _ = app.emit(EVT_EXTERNAL_DRIVES_CHANGED, &updated);
+    Ok(updated)
 }
 
 /// Safely eject a mounted portable storage target drive.
@@ -470,11 +515,13 @@ pub async fn upsert_target(
     }
     state.save_config().await.map_err(err_str)?;
 
-    // Immediately re-scan cards & target statuses so newly assigned portable drives disappear from SD cards!
+    // Immediately re-scan cards, target statuses, and unassigned external drives!
     let updated_cards = list_cards(state.clone()).await?;
-    let updated_statuses = list_target_statuses(state).await?;
+    let updated_statuses = list_target_statuses(state.clone()).await?;
+    let updated_drives = list_external_drives(state).await?;
     let _ = app.emit(EVT_CARDS_CHANGED, &updated_cards);
     let _ = app.emit(EVT_TARGET_STATUSES_CHANGED, &updated_statuses);
+    let _ = app.emit(EVT_EXTERNAL_DRIVES_CHANGED, &updated_drives);
 
     Ok(target)
 }
@@ -504,9 +551,11 @@ pub async fn delete_target(
             triggered.insert(c.id.clone());
         }
     }
-    let updated_statuses = list_target_statuses(state).await?;
+    let updated_statuses = list_target_statuses(state.clone()).await?;
+    let updated_drives = list_external_drives(state).await?;
     let _ = app.emit(EVT_CARDS_CHANGED, &updated_cards);
     let _ = app.emit(EVT_TARGET_STATUSES_CHANGED, &updated_statuses);
+    let _ = app.emit(EVT_EXTERNAL_DRIVES_CHANGED, &updated_drives);
 
     Ok(())
 }
@@ -568,6 +617,8 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
     let mut volumes: Vec<MountedVolumeInfo> = Vec::new();
     #[cfg(not(target_os = "android"))]
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    #[cfg(not(target_os = "android"))]
+    let mac_mounts = query_macos_mounts();
 
     #[cfg(not(target_os = "android"))]
     {
@@ -582,7 +633,10 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
                 || mp_str.starts_with("/private")
                 || mp_str.starts_with("/dev")
                 || mp_str.contains("com.apple.")
-                || mp_str.ends_with("/Macintosh HD");
+                || mp_str.ends_with("/Macintosh HD")
+                || mp_str.ends_with("/Recovery")
+                || mp_str.ends_with("/Preboot")
+                || mp_str.ends_with("/VM");
             #[cfg(target_os = "windows")]
             let is_sys = mp_str.to_uppercase() == "C:\\" || mp_str.to_uppercase() == "C:";
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -591,10 +645,25 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
                 || mp_str.starts_with("/proc")
                 || mp_str.starts_with("/sys");
 
-            if is_sys || !seen.insert(mp_str.clone()) {
+            if is_sys {
                 continue;
             }
-            let fs_name = disk.file_system().to_string_lossy().to_string();
+            if let Some(m) = mac_mounts.get(&mp_str) {
+                if m.is_nobrowse {
+                    continue;
+                }
+            }
+            if !seen.insert(mp_str.clone()) {
+                continue;
+            }
+            let mac_meta = mac_mounts.get(&mp_str);
+            let mut fs_name = disk.file_system().to_string_lossy().to_string();
+            if let Some(m) = mac_meta {
+                if fs_name.is_empty() || m.fs_type.eq_ignore_ascii_case("ntfs") {
+                    fs_name = m.fs_type.to_uppercase();
+                }
+            }
+            let is_read_only = disk.is_read_only() || mac_meta.map(|m| m.is_read_only).unwrap_or(false);
             let raw_name = disk.name().to_string_lossy().trim().to_string();
             let name = if raw_name.is_empty() {
                 mp.file_name()
@@ -622,6 +691,7 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
                 total_bytes: disk.total_space(),
                 available_bytes: disk.available_space(),
                 likely_cloud_or_nas,
+                is_read_only,
             });
         }
     }
@@ -640,6 +710,15 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
                     }
                 }
                 let mp_str = path.to_string_lossy().to_string();
+                if mp_str.ends_with("/Recovery") || mp_str.ends_with("/Macintosh HD") {
+                    continue;
+                }
+                let mac_meta = mac_mounts.get(&mp_str);
+                if let Some(m) = mac_meta {
+                    if m.is_nobrowse {
+                        continue;
+                    }
+                }
                 if !seen.insert(mp_str.clone()) {
                     continue;
                 }
@@ -655,9 +734,12 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
                         || nl.contains("nas"),
                     name,
                     path: mp_str,
-                    file_system: "Mounted".to_string(),
+                    file_system: mac_meta
+                        .map(|m| m.fs_type.to_uppercase())
+                        .unwrap_or_else(|| "Mounted".to_string()),
                     total_bytes: 0,
                     available_bytes: 0,
+                    is_read_only: mac_meta.map(|m| m.is_read_only).unwrap_or(false),
                 });
             }
         }
@@ -685,6 +767,7 @@ fn collect_mounted_volumes() -> Vec<MountedVolumeInfo> {
                         total_bytes: 0,
                         available_bytes: 0,
                         likely_cloud_or_nas: true,
+                        is_read_only: false,
                     });
                 }
             }
@@ -803,6 +886,67 @@ pub async fn open_local_network_settings() -> CmdResult<bool> {
         return Ok(status.success());
     }
     #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn open_disk_utility() -> CmdResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-a")
+            .arg("Disk Utility")
+            .status()
+            .map_err(err_str)?;
+        return Ok(status.success());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "start", "diskmgmt.msc"])
+            .status()
+            .map_err(err_str)?;
+        return Ok(status.success());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn open_local_path(path: String) -> CmdResult<bool> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(trimmed)
+            .status()
+            .map_err(err_str)?;
+        return Ok(status.success());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let status = std::process::Command::new("explorer")
+            .arg(trimmed)
+            .status()
+            .map_err(err_str)?;
+        return Ok(status.success());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .status()
+            .map_err(err_str)?;
+        return Ok(status.success());
+    }
+    #[cfg(target_os = "android")]
     {
         Ok(false)
     }

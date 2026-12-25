@@ -15,13 +15,16 @@ import {
   Play,
   RefreshCw,
   Settings2,
+  ShieldAlert,
   Smartphone,
   Sparkles,
   Trash2,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import type {
   CardVolume,
+  ExternalDriveInfo,
   FileTransferEvent,
   StorageTarget,
   SyncHistoryRecord,
@@ -41,6 +44,7 @@ import { LiveProgressCard } from "./LiveProgressCard";
 
 interface HomeViewProps {
   cards: CardVolume[];
+  externalDrives: ExternalDriveInfo[];
   targets: StorageTarget[];
   targetStatuses: TargetRuntimeStatus[];
   history: SyncHistoryRecord[];
@@ -50,11 +54,17 @@ interface HomeViewProps {
   isMobile: boolean;
   ejectingCardId: string | null;
   ejectingTargetId: string | null;
+  ejectingDrivePath: string | null;
   onOpenCardDetail: (cardId: string) => void;
   onQuickSyncPrompt: (card: CardVolume) => void;
   onSetAsPortableTarget: (card: CardVolume) => void;
+  onSetExternalDriveAsTarget: (drive: ExternalDriveInfo) => void;
+  onAddExternalDriveAsSource: (drive: ExternalDriveInfo) => Promise<void>;
   onEjectCard: (card: CardVolume) => Promise<void>;
   onEjectTargetDrive: (target: StorageTarget) => Promise<void>;
+  onEjectExternalDrive: (drive: ExternalDriveInfo) => Promise<void>;
+  onOpenDiskUtility: () => Promise<void>;
+  onOpenLocalPath: (path: string) => Promise<void>;
   onRefreshCards: () => Promise<void>;
   onAddManualFolder: () => Promise<void>;
   onRemoveManualSource: (cardId: string) => Promise<void>;
@@ -67,6 +77,7 @@ interface HomeViewProps {
 
 export const HomeView: React.FC<HomeViewProps> = ({
   cards,
+  externalDrives,
   targets,
   targetStatuses,
   history,
@@ -76,11 +87,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   isMobile,
   ejectingCardId,
   ejectingTargetId,
+  ejectingDrivePath,
   onOpenCardDetail,
   onQuickSyncPrompt,
   onSetAsPortableTarget,
+  onSetExternalDriveAsTarget,
+  onAddExternalDriveAsSource,
   onEjectCard,
   onEjectTargetDrive,
+  onEjectExternalDrive,
+  onOpenDiskUtility,
+  onOpenLocalPath,
   onRefreshCards,
   onAddManualFolder,
   onRemoveManualSource,
@@ -232,6 +249,145 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <p className="text-[11px] text-zinc-500">
             此移动硬盘已被记住为优先存储目标，插入时不会触发 SD 卡备份弹窗；插入相机 SD 卡后将优先同步至此硬盘，拔出后自动回退到上次使用的 NAS。
           </p>
+        </section>
+      )}
+
+      {/* Unassigned External Hard Drives / SSDs (auto-detected so plugging in a portable HDD never has "no reaction") */}
+      {externalDrives.length > 0 && (
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-sky-200">
+              <HardDrive className="w-4 h-4 text-sky-400" />
+              检测到未配置的外置移动硬盘（{externalDrives.length}）
+            </div>
+            <span className="text-[11px] text-zinc-500">
+              不会自动处理盘内文件，可一键设为优先存储目标
+            </span>
+          </div>
+
+          <div className="space-y-3">
+            {externalDrives.map((drive) => {
+              const isEjecting = ejectingDrivePath === drive.mountPath;
+              return (
+                <div
+                  key={drive.mountPath}
+                  className={`rounded-2xl border p-4 space-y-3 ${
+                    drive.isReadOnly
+                      ? "border-amber-500/40 bg-gradient-to-r from-[#211a14] to-[#151822]"
+                      : "border-sky-500/35 bg-gradient-to-r from-[#131d29] to-[#151a24]"
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                          drive.isReadOnly
+                            ? "bg-amber-500/15 border-amber-500/35 text-amber-400"
+                            : "bg-sky-500/15 border-sky-500/35 text-sky-400"
+                        }`}
+                      >
+                        {drive.isReadOnly ? (
+                          <ShieldAlert className="w-5 h-5" />
+                        ) : (
+                          <HardDrive className="w-5 h-5" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-sm font-semibold text-white truncate">
+                            {drive.name}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-zinc-300 font-mono-num">
+                            {drive.fileSystem}
+                          </span>
+                          {drive.isReadOnly ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-medium">
+                              只读挂载（当前无法写入）
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/18 text-sky-300 border border-sky-500/35">
+                              可读写 · 可设为存储目标
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 font-mono-num truncate mt-0.5">
+                          {drive.mountPath}
+                          {drive.totalBytes > 0
+                            ? ` · 可用 ${formatBytes(drive.availableBytes)} / 共 ${formatBytes(drive.totalBytes)}`
+                            : ""}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {!drive.isReadOnly ? (
+                        <button
+                          type="button"
+                          onClick={() => onSetExternalDriveAsTarget(drive)}
+                          disabled={isRunning || isEjecting}
+                          className="px-3 py-1.5 rounded-lg bg-[#e89b3c] hover:bg-[#f2a94c] text-[#111318] text-xs font-semibold flex items-center gap-1.5 transition shadow-md shadow-amber-500/15 disabled:opacity-40"
+                        >
+                          <HardDrive className="w-3.5 h-3.5" />
+                          设为移动存储目标（优先）
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void onOpenLocalPath(drive.mountPath)}
+                            className="px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-zinc-100 border border-white/12 text-[11px] font-medium flex items-center gap-1 transition"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
+                            打开硬盘拷贝资料
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onOpenDiskUtility()}
+                            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 text-[11px] font-semibold flex items-center gap-1 transition"
+                          >
+                            <Wrench className="w-3.5 h-3.5" />
+                            打开磁盘工具（转 exFAT）
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => void onAddExternalDriveAsSource(drive)}
+                        disabled={isRunning || isEjecting}
+                        title="把此移动硬盘当作备份源来读取照片视频"
+                        className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-200 border border-white/10 text-[11px] font-medium transition disabled:opacity-40"
+                      >
+                        作为源读取
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void onEjectExternalDrive(drive)}
+                        disabled={isRunning || isEjecting}
+                        title="安全推出移动硬盘"
+                        className="px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/14 text-zinc-200 border border-white/10 text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+                      >
+                        {isEjecting ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <ArrowUpFromLine className="w-3 h-3" />
+                        )}
+                        推出
+                      </button>
+                    </div>
+                  </div>
+
+                  {drive.isReadOnly && drive.readOnlyReason && (
+                    <div className="rounded-xl bg-black/30 border border-amber-500/25 px-3.5 py-2.5 text-[11px] text-amber-100/90 leading-relaxed">
+                      <strong className="text-amber-300">为什么不能直接设为写入目标？</strong>{" "}
+                      {drive.readOnlyReason}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </section>
       )}
 
